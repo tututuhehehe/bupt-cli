@@ -47,7 +47,7 @@
 
 ```bash
 unzip bupt-macos-arm64.zip && chmod +x bupt-macos-arm64/bupt
-bupt --version        # 期望输出 bupt 0.6.0
+bupt --version        # 期望输出 bupt 0.6.1
 ```
 
 把二进制放进 PATH 即可（例如本仓库根目录；`~/.zshrc` 已把 `moon_cli_or_tool/*` 全部加入 PATH 的机器直接复制进去就行）。

@@ -47,7 +47,7 @@ Download `bupt-macos-arm64.zip` from [Releases](https://github.com/tututuhehehe/
 
 ```bash
 unzip bupt-macos-arm64.zip && chmod +x bupt-macos-arm64/bupt
-bupt --version        # expect: bupt 0.6.0
+bupt --version        # expect: bupt 0.6.1
 ```
 
 Put the binary anywhere on your `PATH`. Build it yourself (the script smoke-tests offline before packaging):

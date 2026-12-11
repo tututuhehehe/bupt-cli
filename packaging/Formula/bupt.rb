@@ -1,8 +1,8 @@
 class Bupt < Formula
   desc "Command-line client for BUPT campus services (unofficial)"
   homepage "https://github.com/tututuhehehe/bupt-cli"
-  url "https://github.com/tututuhehehe/bupt-cli/releases/download/v0.6.0/bupt-macos-arm64.zip"
-  sha256 "8f92233c1566428da162a19ace285c1ae0e727c88bdead36d501ae8c7533fe93"
+  url "https://github.com/tututuhehehe/bupt-cli/releases/download/v0.6.1/bupt-macos-arm64.zip"
+  sha256 "3a5c0b3eeee6d29c1a0a1c4c391cecf7218e5f449d28db12ac8f79444da0fab2"
   license "MIT"
   depends_on arch: :arm64
 
