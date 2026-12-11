@@ -19,6 +19,7 @@ pub(crate) fn commands() -> Vec<Command> {
         Command::new("library")
             .about("Search the campus library")
             .subcommand_required(true)
+            .arg_required_else_help(true)
             .subcommand(
                 Command::new("search")
                     .about("Find a title")

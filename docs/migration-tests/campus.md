@@ -12,7 +12,8 @@ Rust 合同：`docs/rust-migration.md`。本文件记录测试、实现边界与
 |---|---|---|
 | `library_search_rejects_blank_keyword_without_reading_credentials` | 空白/空关键词在凭据解析前以 usage 失败；损坏的 credentials 不会抢先成为 auth | `test_search_rejects_blank_keyword`，`library.py:search` |
 | `library_hold_and_ebook_reject_blank_ids_without_reading_credentials` | hold/ebook 空 id 在凭据读取前以 usage 失败；错误点名 `recCtrlId` | `test_holdings_rejects_blank_id`、`test_electronic_resources_rejects_blank_id` |
-| `library_requires_explicit_subcommands_and_arguments` | `library`、`search`、`hold`、`ebook` 缺子命令/位置参数均为 usage | `cli.py` library 分派 |
+| `library_requires_explicit_subcommands_and_arguments` | `search`、`hold`、`ebook` 缺位置参数均为 usage；裸 `library` 不在此列（等价 `library -h`，见下行新合同） | `cli.py` library 分派 |
+| `bare_library_is_equivalent_to_short_help` | 裸 `bupt library` 与 `bupt library -h` 逐字相同（文本、退出 0） | 合同变更：与根命令裸调用规则一致 |
 | `library_rejects_invalid_pagination` | `--page` / `--page-size` 下界、非整数、`--timeout 0` 在参数解析阶段拒绝 | `cli.py:_int_at_least`、`_positive_float` |
 | `electricity_default_placeholder_needs_a_campus_session` | 无参数使用占位宿舍后进入凭据层，返回 auth 3；不创建会话缓存 | `test_default_dorm_is_xitucheng_xue1_101` 的本地部分 |
 | `electricity_building_flag_requires_a_room_without_falling_back` | 传 `--building` 时即使 env/config 有 room 也要求 `--room` | `test_building_without_room_is_usage_error`、`resolve_dorm` |

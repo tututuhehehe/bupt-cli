@@ -24,7 +24,8 @@
 | 删除 `homework list`、`schedule exams`、`probe` 旧名，连 `--help` 也不放行 | `test_help_subcommand_prints_usage` 中的旧 `homework list` 预期；合同的有意变化 | `removed_command_names_are_not_aliases` |
 | 未知 help 主题是 usage JSON，不是文本/裸 argparse | `test_help_subcommand_rejects_unknown_topic` | `unknown_help_topics_are_usage_errors_on_stderr` |
 | `--version` 保持文本、不产生本地状态 | `build.sh` 冒烟测试；`cli.py` 的 `--version` | `version_is_text_and_does_not_touch_state` |
-| 无命令是 usage 错误（退出 2） | `test_usage_error_for_missing_command` | `missing_command_is_a_usage_error` |
+| 无命令等价于 `-h`（文本、退出 0）：裸 `bupt` 与 `bupt -h` 逐字相同 | `test_usage_error_for_missing_command`（旧 Python 合同已变更） | `bare_invocation_is_equivalent_to_short_help` |
+| 带全局 flag 但无命令仍是 usage 错误（退出 2） | 同上（旧合同的 flag 分支保留） | `flags_without_a_command_are_still_usage_errors` |
 | 成功结果只写一个带 `schema: "bupt.v1"` 的 stdout JSON 文档 | `test_success_envelope_has_ok`；合同新增 schema | `status_is_one_compact_json_document_with_schema` |
 | `--pretty` 只改排版，不改值；全局与子命令之后均可 | `test_pretty_flag_after_subcommand`；合同明确“`--pretty` 不改变值” | `pretty_changes_layout_without_changing_values`、`pretty_changes_error_layout_without_changing_values` |
 | 错误只写一个 stderr JSON，stdout 为空；usage=2、auth=3 | `test_error_envelope_exit_codes` | 各错误用例统一经 `assert_error_json`；`homework_uses_the_canonical_default_entry` 覆盖 auth=3 |
@@ -66,7 +67,7 @@
 - `--check` / `--repo OWNER/REPO` 保留；`--repo` 只接受严格的 `OWNER/REPO`，URL、空值、额外路径段在联网和写状态前以 usage（退出 2）拒绝。
 - `--check` 通过注入的 `Transport` 发起一次 `GET https://github.com/OWNER/REPO/releases/latest`，带 `User-Agent: bupt-cli`；不跟随重定向，不访问 `api.github.com`，不下载 asset。
 - 只有 301/302/303/307/308 且 `Location` 是同一仓库的 `https://github.com/OWNER/REPO/releases/tag/<tag>` 才接受；主机、仓库或路径不符、query/fragment、额外路径段、缺失 Location 都以 upstream（退出 5）失败关闭。`<tag> == latest` 保留 Python 的“无版本号”成功结果。
-- 成功字段沿用 Python：`current`、`repo`、`latest`（去掉前导 `v`）、`update_available`、`note`。`current` 取编译时的 `CARGO_PKG_VERSION`（当前为 `0.6.0`，以 Cargo.toml 为准），不硬编码 Python 的 `__version__`。无 release（404 且无有效 Location）是成功结果（`update_available=false`），不是错误。`--check` 在 debug/源码/未设置发布标记的构建中 note 说明“当前不是独立发行二进制，未自动安装”，不沿用 Python 会承诺安装的文案。
+- 成功字段沿用 Python：`current`、`repo`、`latest`（去掉前导 `v`）、`update_available`、`note`。`current` 取编译时的 `CARGO_PKG_VERSION`（当前为 `0.6.1`，以 Cargo.toml 为准），不硬编码 Python 的 `__version__`。无 release（404 且无有效 Location）是成功结果（`update_available=false`），不是错误。`--check` 在 debug/源码/未设置发布标记的构建中 note 说明“当前不是独立发行二进制，未自动安装”，不沿用 Python 会承诺安装的文案。
 - 版本比较只取前三个数字段，并按 Python 的短元组规则比较，`1.10.0 > 1.9.0`；相等或更旧的 tag 不报告升级。
 - 错误分层：传输失败=4 network；401/403=3 auth；其他 HTTP 状态和畸形/外来重定向=5 upstream。检查不写 config/cache/暂存文件。
 - 默认 `update`（无 `--check`）先执行同一 release 检查。无 release、无版本号、已是最新版本都成功返回且不写文件；有新版本才进入安装路径。正式 CLI 已接入独立的 GitHub 传输；只有获准的发布构建才会下载并替换。

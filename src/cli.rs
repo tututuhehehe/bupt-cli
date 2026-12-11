@@ -138,6 +138,7 @@ fn command_tree() -> (Command, Vec<(String, Run)>) {
         .about("北邮校园服务命令行工具")
         .disable_help_subcommand(true)
         .subcommand_required(true)
+        .arg_required_else_help(true)
         .arg(
             Arg::new("pretty")
                 .long("pretty")
@@ -232,7 +233,9 @@ fn run(
             Err(err)
                 if matches!(
                     err.kind(),
-                    ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+                    ErrorKind::DisplayHelp
+                        | ErrorKind::DisplayVersion
+                        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
                 ) =>
             {
                 write!(stdout, "{err}").map_err(write_error)?;

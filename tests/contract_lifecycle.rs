@@ -447,20 +447,38 @@ fn version_is_text_and_does_not_touch_state() {
 }
 
 #[test]
-fn missing_command_is_a_usage_error() {
+fn bare_invocation_is_equivalent_to_short_help() {
     let sandbox = Sandbox::new();
 
-    let inv = sandbox.run(&[]);
-    assert_error_json(&inv, 2, "usage");
+    let bare = assert_text_output(&sandbox.run(&[]));
+    let short_help = assert_text_output(&sandbox.run(&["-h"]));
     assert_eq!(
-        stderr_text(&inv).lines().count(),
-        1,
-        "error envelopes must be one compact JSON document: {:?}",
-        stderr_text(&inv)
+        bare, short_help,
+        "bare `bupt` must be equivalent to `bupt -h`"
     );
+    for command in PUBLIC_COMMANDS {
+        assert!(
+            bare.contains(command),
+            "bare `bupt` help does not mention {command:?}:\n{bare}"
+        );
+    }
     assert!(
         tree(sandbox.root()).is_empty(),
-        "a missing command must not create local state: {:?}",
+        "a bare invocation must not create local state: {:?}",
+        tree(sandbox.root())
+    );
+}
+
+#[test]
+fn flags_without_a_command_are_still_usage_errors() {
+    let sandbox = Sandbox::new();
+
+    for args in [&["--pretty"][..], &["--timeout", "5"][..]] {
+        assert_error_json(&sandbox.run(args), 2, "usage");
+    }
+    assert!(
+        tree(sandbox.root()).is_empty(),
+        "flags without a command must not create local state: {:?}",
         tree(sandbox.root())
     );
 }

@@ -147,12 +147,30 @@ fn library_hold_and_ebook_reject_blank_ids_without_reading_credentials() {
 }
 
 #[test]
+fn bare_library_is_equivalent_to_short_help() {
+    let sandbox = Sandbox::new();
+
+    let bare = sandbox.run(&["library"]);
+    assert_eq!(bare.code(), 0, "bare `bupt library` exit code");
+    assert!(
+        bare.0.stderr.is_empty(),
+        "bare `bupt library` must not write to stderr: {:?}",
+        String::from_utf8_lossy(&bare.0.stderr)
+    );
+    let short_help = sandbox.run(&["library", "-h"]);
+    assert_eq!(
+        bare.0.stdout, short_help.0.stdout,
+        "bare `bupt library` must be equivalent to `bupt library -h`"
+    );
+    assert_no_session_file(&sandbox);
+}
+
+#[test]
 fn library_requires_explicit_subcommands_and_arguments() {
     let sandbox = Sandbox::new();
     write_malformed_credentials(&sandbox);
 
     for args in [
-        vec!["library"],
         vec!["library", "search"],
         vec!["library", "hold"],
         vec!["library", "ebook"],
