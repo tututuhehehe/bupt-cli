@@ -71,9 +71,7 @@ pub(super) fn require_ucloud_session(context: &mut Context<'_>) -> CliResult<(St
     let (access_token, user_id, token_json) = {
         let token = cas_session.ucloud_token(context.transport)?;
         let (access_token, user_id) = token.identity_pair().ok_or_else(|| {
-            CliError::new(
-                3,
-                "auth",
+            CliError::auth(
                 "the UCloud token did not identify a user",
                 "Run `bupt login` again to verify the account.",
             )
@@ -122,9 +120,7 @@ pub(super) fn require_mobile_jwgl_token(context: &mut Context<'_>) -> CliResult<
     )?;
     let account = parse_native_account(&credentials)?;
     if account.role != Role::Undergraduate {
-        return Err(CliError::new(
-            3,
-            "auth",
+        return Err(CliError::auth(
             "mobile JWGL is only available for undergraduate accounts",
             "Graduate accounts do not exist in the undergraduate mobile JWGL system; use the graduate academic commands.",
         ));
@@ -339,11 +335,7 @@ fn login_outcome(context: &Context<'_>, request: &LoginRequest) -> Outcome {
         "cas_logins_this_run": 1,
         "credentials_path": path_string(&context.config_dir.join(CREDENTIALS_FILENAME)),
     });
-    Outcome {
-        data,
-        code: 0,
-        diagnostic: None,
-    }
+    Outcome::ok(data)
 }
 
 fn role_name(role: Role) -> &'static str {
@@ -597,9 +589,7 @@ fn read_private_json(path: &Path, label: &str) -> CliResult<Map<String, Value>> 
     #[cfg(unix)]
     {
         if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(CliError::new(
-                3,
-                "auth",
+            return Err(CliError::auth(
                 format!("the local {label} file is not private"),
                 "Run `bupt login` again to recreate it with owner-only permissions.",
             ));
@@ -835,17 +825,10 @@ fn commit_login(
     )?;
 
     staged_credentials.commit().map_err(|_| {
-        CliError::new(
-            5,
-            "upstream",
-            "CAS verification succeeded but the local credentials could not be committed",
-            "The previous credentials and session were left in place; inspect local permissions and retry `bupt login`.",
-        )
+        CliError::upstream("CAS verification succeeded but the local credentials could not be committed", "The previous credentials and session were left in place; inspect local permissions and retry `bupt login`.")
     })?;
     if staged_session.commit().is_err() {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             "CAS verification succeeded and new credentials were saved, but the local session could not be committed",
             "Run `bupt login` again; the previous session is no longer accepted for the new credential revision.",
         ));
@@ -870,9 +853,7 @@ fn write_session_json(cache_dir: &Path, data: &Map<String, Value>) -> CliResult<
     bytes.push(b'\n');
     let mut staged = StagedWrite::stage(cache_dir, &cache_dir.join(SESSION_FILENAME), &bytes)?;
     staged.commit().map_err(|_| {
-        CliError::new(
-            5,
-            "upstream",
+        CliError::upstream(
             "the refreshed session token was obtained but the local session could not be updated",
             "Retry the command; if it persists, inspect local permissions and run `bupt login`.",
         )
@@ -958,18 +939,14 @@ fn ensure_supported_platform() -> CliResult<()> {
 }
 
 fn local_error(message: impl Into<String>) -> CliError {
-    CliError::new(
-        3,
-        "auth",
+    CliError::auth(
         message,
         "Check the local identity state permissions and retry.",
     )
 }
 
 fn session_error(message: impl Into<String>) -> CliError {
-    CliError::new(
-        3,
-        "auth",
+    CliError::auth(
         message,
         "Run `bupt login` to create a verified local session.",
     )
@@ -977,9 +954,7 @@ fn session_error(message: impl Into<String>) -> CliError {
 
 #[cfg(not(unix))]
 fn platform_error() -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         "secure local identity storage is not implemented on this platform",
         "Use a supported Unix platform; no local state was changed.",
     )
@@ -1052,17 +1027,7 @@ mod tests {
         }
     }
 
-    fn response(status: u16, headers: &[(&str, &str)], body: &str) -> Response {
-        Response {
-            status,
-            headers: headers
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect(),
-            body: body.as_bytes().to_vec(),
-        }
-    }
-
+    use crate::transport::testing::respond_headers as response;
     fn enqueue(
         transport: &mut Scripted,
         method: &'static str,
@@ -2508,7 +2473,7 @@ mod tests {
         transport.expected.push_back((
             "POST",
             MOBILE_LOGIN_URL.to_owned(),
-            Err(CliError::new(4, "network", "synthetic network failure", "")),
+            Err(CliError::network("synthetic network failure", "")),
         ));
         let error = {
             let mut context = sandbox.context(&mut transport);

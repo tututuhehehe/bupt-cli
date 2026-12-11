@@ -130,20 +130,16 @@ fn update_with_target(
 
 #[cfg(not(windows))]
 fn not_installed_outcome(repo: &str, latest: &str, current: &str) -> Outcome {
-    Outcome {
-        data: json!({
-            "current": current,
-            "repo": repo,
-            "latest": latest,
-            "update_available": true,
-            "installed_to": null,
-            "note": format!(
-                "找到新版本 {latest}，但当前不是独立二进制，未自动安装；请下载 release 附件，或使用带发布标记的构建手动替换"
-            ),
-        }),
-        code: 0,
-        diagnostic: None,
-    }
+    Outcome::ok(json!({
+        "current": current,
+        "repo": repo,
+        "latest": latest,
+        "update_available": true,
+        "installed_to": null,
+        "note": format!(
+            "找到新版本 {latest}，但当前不是独立二进制，未自动安装；请下载 release 附件，或使用带发布标记的构建手动替换"
+        ),
+    }))
 }
 
 fn release_outcome(
@@ -153,17 +149,13 @@ fn release_outcome(
     update_available: Option<bool>,
     note: String,
 ) -> Outcome {
-    Outcome {
-        data: json!({
-            "current": current,
-            "repo": repo,
-            "latest": latest,
-            "update_available": update_available,
-            "note": note,
-        }),
-        code: 0,
-        diagnostic: None,
-    }
+    Outcome::ok(json!({
+        "current": current,
+        "repo": repo,
+        "latest": latest,
+        "update_available": update_available,
+        "note": note,
+    }))
 }
 
 fn is_release_build() -> bool {
@@ -199,9 +191,7 @@ fn install_release(
     _target_override: Option<&Path>,
     _fs: &dyn UpdateFs,
 ) -> CliResult<Outcome> {
-    Err(CliError::new(
-        5,
-        "upstream",
+    Err(CliError::upstream(
         format!(
             "version {latest} is available, but Windows in-place replacement is not implemented"
         ),
@@ -220,9 +210,7 @@ fn install_release(
     fs: &dyn UpdateFs,
 ) -> CliResult<Outcome> {
     let asset = release_asset(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
-        CliError::new(
-            5,
-            "upstream",
+        CliError::upstream(
             format!(
                 "no release asset is defined for {}/{}",
                 std::env::consts::OS,
@@ -248,25 +236,19 @@ fn install_release(
 
     let archive = download_asset(context, repo, tag, asset)?;
     let binary = archive::extract_bupt(&archive).map_err(|error| {
-        CliError::new(
-            5,
-            "upstream",
+        CliError::upstream(
             format!("release archive is invalid: {error}"),
             "The downloaded release asset was rejected; no files were changed.",
         )
     })?;
     if binary::is_python_launcher(&binary) {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             "release archive contains a Python launcher, not the native Rust binary",
             "The downloaded release asset was rejected; no files were changed.",
         ));
     }
     if binary.is_empty() || !binary::is_native_executable(&binary) {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             "release archive does not contain a native bupt executable",
             "The downloaded release asset was rejected; no files were changed.",
         ));
@@ -290,9 +272,7 @@ fn install_release(
         .read(&staged)
         .map_err(|error| fs_error("cannot verify the staged binary", error))?;
     if staged_bytes != binary {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             "the staged binary does not match the verified archive",
             "No files were changed; check free space and retry.",
         ));
@@ -313,9 +293,7 @@ fn install_release(
         .read(&backup)
         .map_err(|error| fs_error("cannot verify the backup", error))?;
     if original != backed_up {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             "the backup does not match the current binary",
             "No files were replaced; check free space and retry.",
         ));
@@ -332,9 +310,7 @@ fn install_release(
                 backup.display()
             ),
         };
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             message,
             "The current binary was not replaced.",
         ));
@@ -342,9 +318,7 @@ fn install_release(
 
     if let Err(reason) = verify_replaced_target(fs, &target.path, &binary) {
         return match fs.rename(&backup, &target.path) {
-            Ok(()) => Err(CliError::new(
-                5,
-                "upstream",
+            Ok(()) => Err(CliError::upstream(
                 format!(
                     "replacement verification failed: {reason}; the original binary was restored"
                 ),
@@ -352,9 +326,7 @@ fn install_release(
             )),
             Err(error) => {
                 backup_guard.keep = true;
-                Err(CliError::new(
-                    5,
-                    "upstream",
+                Err(CliError::upstream(
                     format!(
                         "replacement verification failed: {reason}; the backup remains at {} but restoring it failed: {error}",
                         backup.display()
@@ -370,19 +342,15 @@ fn install_release(
         Ok(()) => String::new(),
         Err(error) => format!("；暂存目录清理失败：{error}"),
     };
-    Ok(Outcome {
-        data: json!({
-            "current": current,
-            "repo": repo,
-            "latest": latest,
-            "update_available": true,
-            "installed_to": target.path.to_string_lossy(),
-            "backup": backup.to_string_lossy(),
-            "note": format!("已更新到 {latest}，重新运行即可生效{cleanup_note}"),
-        }),
-        code: 0,
-        diagnostic: None,
-    })
+    Ok(Outcome::ok(json!({
+        "current": current,
+        "repo": repo,
+        "latest": latest,
+        "update_available": true,
+        "installed_to": target.path.to_string_lossy(),
+        "backup": backup.to_string_lossy(),
+        "note": format!("已更新到 {latest}，重新运行即可生效{cleanup_note}"),
+    })))
 }
 
 fn backup_path(target: &Path) -> CliResult<PathBuf> {
@@ -395,9 +363,7 @@ fn backup_path(target: &Path) -> CliResult<PathBuf> {
 
 fn ensure_backup_absent(fs: &dyn UpdateFs, backup: &Path) -> CliResult<()> {
     match fs.symlink_metadata(backup) {
-        Ok(_) => Err(CliError::new(
-            5,
-            "upstream",
+        Ok(_) => Err(CliError::upstream(
             format!(
                 "refusing to overwrite the existing backup at {}",
                 backup.display()
@@ -522,26 +488,21 @@ fn download_asset(
 ) -> CliResult<Vec<u8>> {
     let mut url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
     for _ in 0..=MAX_ASSET_REDIRECTS {
-        let response = context.transport.send(Request {
-            method: "GET",
-            url: url.clone(),
-            headers: vec![("User-Agent".into(), USER_AGENT.into())],
-            body: Vec::new(),
-        })?;
+        let response = context.transport.send(Request::get(
+            url.clone(),
+            vec![("User-Agent".into(), USER_AGENT.into())],
+            Vec::new(),
+        ))?;
         match response.status {
             200..=299 => {
                 if response.body.is_empty() {
-                    return Err(CliError::new(
-                        5,
-                        "upstream",
+                    return Err(CliError::upstream(
                         "release asset download returned an empty body",
                         "No files were changed.",
                     ));
                 }
                 if response.body.len() > MAX_ASSET_BYTES {
-                    return Err(CliError::new(
-                        5,
-                        "upstream",
+                    return Err(CliError::upstream(
                         "release asset is too large",
                         "No files were changed.",
                     ));
@@ -549,14 +510,12 @@ fn download_asset(
                 return Ok(response.body);
             }
             301 | 302 | 303 | 307 | 308 => {
-                let location = header(&response.headers, "location")
+                let location = crate::transport::header_value(&response.headers, "location")
                     .ok_or_else(|| malformed_asset_redirect("redirect has no Location header"))?;
                 url = asset_redirect(location, repo)?;
             }
             401 | 403 => {
-                return Err(CliError::new(
-                    3,
-                    "auth",
+                return Err(CliError::auth(
                     format!(
                         "release asset download was rejected (HTTP {})",
                         response.status
@@ -567,9 +526,7 @@ fn download_asset(
             status => return Err(asset_http_error(status)),
         }
     }
-    Err(CliError::new(
-        5,
-        "upstream",
+    Err(CliError::upstream(
         "release asset download redirected too many times",
         "No files were changed.",
     ))
@@ -620,39 +577,28 @@ fn asset_redirect(location: &str, repo: &str) -> CliResult<String> {
 }
 
 fn malformed_asset_redirect(reason: &str) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         format!("release asset download returned an invalid redirect: {reason}"),
         "No files were changed.",
     )
 }
 
 fn target_error(message: impl Into<String>) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         message,
         "Only the verified current bupt executable can be replaced.",
     )
 }
 
 fn development_build_error() -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         "refusing to replace a development or test build",
         "Run the installed release binary, or download the release archive manually.",
     )
 }
 
 fn fs_error(operation: &str, error: io::Error) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
-        format!("{operation}: {error}"),
-        "No update was applied.",
-    )
+    CliError::upstream(format!("{operation}: {error}"), "No update was applied.")
 }
 
 struct VerifiedTarget {
@@ -820,7 +766,7 @@ fn latest_release(context: &mut Context<'_>, repo: &str) -> CliResult<Release> {
     })?;
     match response.status {
         301 | 302 | 303 | 307 | 308 => {
-            let location = header(&response.headers, "location")
+            let location = crate::transport::header_value(&response.headers, "location")
                 .ok_or_else(|| malformed_release_redirect("redirect has no Location header"))?;
             let tag = release_tag_from_location(location, repo)?;
             if tag == "latest" {
@@ -829,15 +775,13 @@ fn latest_release(context: &mut Context<'_>, repo: &str) -> CliResult<Release> {
                 Ok(Release::Tag(tag))
             }
         }
-        404 => match header(&response.headers, "location") {
+        404 => match crate::transport::header_value(&response.headers, "location") {
             Some(location) if !location.trim().is_empty() => {
                 Err(upstream_http_error(response.status))
             }
             _ => Ok(Release::Missing),
         },
-        401 | 403 => Err(CliError::new(
-            3,
-            "auth",
+        401 | 403 => Err(CliError::auth(
             format!("release check was rejected (HTTP {})", response.status),
             "GitHub refused the release request.",
         )),
@@ -888,17 +832,8 @@ fn release_tag_from_location(location: &str, repo: &str) -> CliResult<String> {
     Ok(tag.to_owned())
 }
 
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
-}
-
 fn malformed_release_redirect(reason: &str) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         format!("release check returned an invalid redirect: {reason}"),
         "Expected https://github.com/OWNER/REPO/releases/tag/TAG.",
     )
@@ -910,12 +845,7 @@ fn upstream_http_error(status: u16) -> CliError {
     } else {
         "GitHub returned an unexpected response."
     };
-    CliError::new(
-        5,
-        "upstream",
-        format!("release check failed with HTTP {status}"),
-        hint,
-    )
+    CliError::upstream(format!("release check failed with HTTP {status}"), hint)
 }
 
 fn asset_http_error(status: u16) -> CliError {
@@ -924,9 +854,7 @@ fn asset_http_error(status: u16) -> CliError {
     } else {
         "GitHub returned an unexpected response."
     };
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         format!("release asset download failed with HTTP {status}"),
         hint,
     )
@@ -1048,16 +976,12 @@ fn uninstall(matches: &ArgMatches, context: &Context<'_>) -> CliResult<Outcome> 
     }
 
     let note = uninstall_note(dry_run, removed.len(), other_skips, kept);
-    Ok(Outcome {
-        data: json!({
-            "dry_run": dry_run,
-            "removed": removed,
-            "skipped": skipped,
-            "note": note,
-        }),
-        code: 0,
-        diagnostic: None,
-    })
+    Ok(Outcome::ok(json!({
+        "dry_run": dry_run,
+        "removed": removed,
+        "skipped": skipped,
+        "note": note,
+    })))
 }
 
 fn verified_executable(path: &Path) -> Option<PathBuf> {
@@ -1754,11 +1678,7 @@ mod tests {
             transport,
             repo,
             tag,
-            Ok(Response {
-                status: 200,
-                headers: vec![],
-                body: archive,
-            }),
+            Ok(crate::transport::Response::new(200, archive)),
         );
     }
 
@@ -2416,12 +2336,7 @@ mod tests {
             (expect_error(result, "release failure"), transport)
         };
 
-        let (error, transport) = once(Err(CliError::new(
-            4,
-            "network",
-            "synthetic transport failure",
-            "",
-        )));
+        let (error, transport) = once(Err(CliError::network("synthetic transport failure", "")));
         assert_eq!(error.code, 4);
         assert_eq!(error.kind, "network");
         assert_eq!(transport.calls.len(), 1);
@@ -2689,54 +2604,35 @@ mod tests {
         python.extend_from_slice(b"MEI\x0c\x0b\x0a\x0b\x0e");
         let python_archive = archive::test_stored_zip("bupt", &python);
         let cases = [
-            (
-                Err(CliError::new(
-                    4,
-                    "network",
-                    "synthetic transport failure",
-                    "",
-                )),
-                4,
-            ),
+            (Err(CliError::network("synthetic transport failure", "")), 4),
             (Ok(response(500, &[])), 5),
             (
-                Ok(Response {
-                    status: 200,
-                    headers: vec![],
-                    body: b"not a zip archive".to_vec(),
-                }),
+                Ok(crate::transport::Response::new(
+                    200,
+                    b"not a zip archive".to_vec(),
+                )),
                 5,
             ),
             (
-                Ok(Response {
-                    status: 200,
-                    headers: vec![],
-                    body: archive::test_stored_zip("README", b"not the binary"),
-                }),
+                Ok(crate::transport::Response::new(
+                    200,
+                    archive::test_stored_zip("README", b"not the binary"),
+                )),
+                5,
+            ),
+            (Ok(crate::transport::Response::new(200, python_archive)), 5),
+            (
+                Ok(crate::transport::Response::new(
+                    200,
+                    archive::test_stored_zip("bupt", &binary::test_wrong_arch_payload("new")),
+                )),
                 5,
             ),
             (
-                Ok(Response {
-                    status: 200,
-                    headers: vec![],
-                    body: python_archive,
-                }),
-                5,
-            ),
-            (
-                Ok(Response {
-                    status: 200,
-                    headers: vec![],
-                    body: archive::test_stored_zip("bupt", &binary::test_wrong_arch_payload("new")),
-                }),
-                5,
-            ),
-            (
-                Ok(Response {
-                    status: 200,
-                    headers: vec![],
-                    body: archive::test_stored_zip("bupt", &binary::test_truncated_payload("new")),
-                }),
+                Ok(crate::transport::Response::new(
+                    200,
+                    archive::test_stored_zip("bupt", &binary::test_truncated_payload("new")),
+                )),
                 5,
             ),
             (

@@ -8,7 +8,7 @@
 
 use super::detail;
 use super::load_read_session;
-use super::read::Session;
+use super::read::{self, Session};
 use crate::cli::{CliError, CliResult, Context, Outcome};
 use crate::transport::{Request, Response, Transport};
 use clap::{Arg, ArgAction, ArgMatches, Command};
@@ -299,20 +299,16 @@ fn execute_submit_inner(
     });
 
     if request.dry_run {
-        return Ok(Outcome {
-            data: json!({
-                "dry_run": true,
-                "would_upload": planned_files
-                    .iter()
-                    .map(|file| file.name.clone())
-                    .collect::<Vec<_>>(),
-                "would_submit": true,
-                "planned": planned,
-                "note": "no upload and no submit performed",
-            }),
-            code: 0,
-            diagnostic: None,
-        });
+        return Ok(Outcome::ok(json!({
+            "dry_run": true,
+            "would_upload": planned_files
+                .iter()
+                .map(|file| file.name.clone())
+                .collect::<Vec<_>>(),
+            "would_submit": true,
+            "planned": planned,
+            "note": "no upload and no submit performed",
+        })));
     }
 
     let mut uploaded = Vec::with_capacity(planned_files.len());
@@ -453,7 +449,7 @@ fn upload_file(
             "Check the file exists and is readable.",
         )
     })?;
-    let mut headers = auth_headers(&session.access_token);
+    let mut headers = read::auth_headers(&session.access_token);
     headers.push((
         "Content-Type".into(),
         format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}"),
@@ -467,11 +463,9 @@ fn upload_file(
     let payload = response_json(response, "UCloud upload")?;
     let object = payload
         .as_object()
-        .ok_or_else(|| CliError::new(5, "parse", "UCloud upload returned malformed data", ""))?;
+        .ok_or_else(|| CliError::parse("UCloud upload returned malformed data", ""))?;
     if object.get("success").and_then(Value::as_bool) != Some(true) {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             "UCloud upload was explicitly refused by the upstream service",
             "",
         ));
@@ -480,12 +474,7 @@ fn upload_file(
         .get("data")
         .and_then(value_as_string)
         .ok_or_else(|| {
-            CliError::new(
-                5,
-                "parse",
-                "UCloud upload succeeded but returned no resource id",
-                "",
-            )
+            CliError::parse("UCloud upload succeeded but returned no resource id", "")
         })?;
     Ok(UploadedFile {
         resource_id,
@@ -511,8 +500,8 @@ fn submit_once(
         "commitId": "",
     });
     let body = serde_json::to_vec(&body)
-        .map_err(|_| CliError::new(5, "upstream", "cannot serialize submission payload", ""))?;
-    let mut headers = auth_headers(&session.access_token);
+        .map_err(|_| CliError::upstream("cannot serialize submission payload", ""))?;
+    let mut headers = read::auth_headers(&session.access_token);
     headers.push(("Content-Type".into(), "application/json".into()));
     let response = match transport.send(Request {
         method: "POST",
@@ -530,9 +519,7 @@ fn submit_once(
 
     let status = response.status;
     if status == 401 || status == 403 {
-        return Ok(SubmitAttempt::Refused(CliError::new(
-            3,
-            "auth",
+        return Ok(SubmitAttempt::Refused(CliError::auth(
             "UCloud submission was rejected as unauthorized",
             "Run `bupt login --force`, then retry only after confirming the previous attempt.",
         )));
@@ -543,9 +530,7 @@ fn submit_once(
         )));
     }
     if !(200..300).contains(&status) {
-        return Ok(SubmitAttempt::Refused(CliError::new(
-            5,
-            "upstream",
+        return Ok(SubmitAttempt::Refused(CliError::upstream(
             format!("UCloud submission was explicitly refused with HTTP {status}"),
             "The command did not retry the submit request.",
         )));
@@ -593,12 +578,12 @@ fn classify_submit_reply(payload: &Value) -> SubmitAttempt {
         }),
         (SuccessFlag::False, ResultCode::Failure | ResultCode::Missing | ResultCode::Invalid)
         | (SuccessFlag::Missing, ResultCode::Failure)
-        | (SuccessFlag::Invalid, ResultCode::Failure) => SubmitAttempt::Refused(CliError::new(
-            5,
-            "upstream",
-            "UCloud submission was explicitly refused by the upstream service",
-            "The command did not retry the submit request.",
-        )),
+        | (SuccessFlag::Invalid, ResultCode::Failure) => {
+            SubmitAttempt::Refused(CliError::upstream(
+                "UCloud submission was explicitly refused by the upstream service",
+                "The command did not retry the submit request.",
+            ))
+        }
         (SuccessFlag::False, ResultCode::Success)
         | (SuccessFlag::True, ResultCode::Failure | ResultCode::Invalid)
         | (SuccessFlag::Missing, ResultCode::Missing | ResultCode::Invalid)
@@ -612,17 +597,13 @@ fn classify_submit_reply(payload: &Value) -> SubmitAttempt {
 
 fn response_json(response: Response, operation: &str) -> CliResult<Value> {
     if response.status == 401 || response.status == 403 {
-        return Err(CliError::new(
-            3,
-            "auth",
+        return Err(CliError::auth(
             format!("{operation} was rejected as unauthorized"),
             "Run `bupt login --force`, then retry.",
         ));
     }
     if !(200..300).contains(&response.status) {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             format!(
                 "{operation} was explicitly refused with HTTP {}",
                 response.status
@@ -631,52 +612,24 @@ fn response_json(response: Response, operation: &str) -> CliResult<Value> {
         ));
     }
     let payload: Value = serde_json::from_slice(&response.body)
-        .map_err(|_| CliError::new(5, "parse", format!("{operation} returned invalid JSON"), ""))?;
+        .map_err(|_| CliError::parse(format!("{operation} returned invalid JSON"), ""))?;
     let object = payload.as_object().ok_or_else(|| {
-        CliError::new(
-            5,
-            "parse",
-            format!("{operation} returned a non-object response"),
-            "",
-        )
+        CliError::parse(format!("{operation} returned a non-object response"), "")
     })?;
-    if !code_is_ok(object.get("code")) {
+    if !read::code_is_ok(object.get("code")) {
         let message = object.get("msg").and_then(Value::as_str).unwrap_or("");
-        if looks_like_auth_error(message) {
-            return Err(CliError::new(
-                3,
-                "auth",
+        if read::looks_like_auth_error(message) {
+            return Err(CliError::auth(
                 format!("{operation} failed authentication"),
                 "Run `bupt login --force`, then retry.",
             ));
         }
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             format!("{operation} failed with an upstream error"),
             "",
         ));
     }
     Ok(payload)
-}
-
-fn code_is_ok(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => true,
-        Some(Value::Number(number)) => number.as_i64().is_some_and(|code| code == 0 || code == 200),
-        Some(Value::String(text)) => text == "0" || text == "200",
-        _ => false,
-    }
-}
-
-fn looks_like_auth_error(message: &str) -> bool {
-    let text = message.to_ascii_lowercase();
-    text.contains("401")
-        || text.contains("403")
-        || text.contains("token")
-        || text.contains("auth")
-        || text.contains("login")
-        || message.contains("登录")
 }
 
 fn redact_error(mut error: CliError, secrets: &[String]) -> CliError {
@@ -718,17 +671,6 @@ fn redact_text(text: &str, secrets: &[String]) -> String {
         }
     }
     cleaned
-}
-
-fn auth_headers(access_token: &str) -> Vec<(String, String)> {
-    vec![
-        ("Blade-Auth".into(), access_token.to_owned()),
-        ("Tenant-Id".into(), "000000".into()),
-        (
-            "Authorization".into(),
-            "Basic c3dvcmQ6c3dvcmRfc2VjcmV0".into(),
-        ),
-    ]
 }
 
 /// One fixed-boundary multipart body. The wire layer re-checks the exact
@@ -873,13 +815,7 @@ mod tests {
         format!("{UCLOUD_API}/ykt-site/work/submit-view?assignmentId={assignment_id}")
     }
 
-    fn session() -> Session {
-        Session {
-            access_token: "synthetic-access-token".into(),
-            user_id: "synthetic-user".into(),
-        }
-    }
-
+    use super::super::test_session as session;
     fn request(
         assignment_id: &str,
         file: PathBuf,
@@ -1244,9 +1180,7 @@ mod tests {
         let request = request("1000000000000000005", file, false, true, false);
         let (result, transport) = execute_with_reply(
             &request,
-            Err(CliError::new(
-                4,
-                "network",
+            Err(CliError::network(
                 "synthetic timeout with synthetic-access-token",
                 "",
             )),

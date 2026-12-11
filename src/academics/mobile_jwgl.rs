@@ -189,12 +189,12 @@ impl<'a> MobileJwglClient<'a> {
                 Reply::Html if !retried && self.auth.can_retry() => {
                     self.retry_after_auth_failure(&mut retried)?
                 }
-                Reply::Html => return Err(parse_error(path, "返回了 HTML 而不是 JSON")),
+                Reply::Html => return Err(upstream_error(path, "返回了 HTML 而不是 JSON")),
                 Reply::Retry if !retried && self.auth.can_retry() => {
                     self.retry_after_auth_failure(&mut retried)?
                 }
                 Reply::Retry => {
-                    return Err(auth_error(
+                    return Err(CliError::auth(
                         "移动教务拒绝了当前会话",
                         "请重新执行 `bupt login --role undergraduate`，本次不会再次提交密码。",
                     ));
@@ -220,14 +220,14 @@ impl<'a> MobileJwglClient<'a> {
             self.auth.invalidate();
             token = self.auth.token()?;
             if token.is_expired(now) {
-                return Err(auth_error(
+                return Err(CliError::auth(
                     "缓存的本科 mobile JWGL token 已过期",
                     "由 identity 刷新本科教务 token；必要时重新执行 `bupt login --role undergraduate`。",
                 ));
             }
         }
         if token.token.is_empty() {
-            return Err(auth_error(
+            return Err(CliError::auth(
                 "identity 返回了空的本科 mobile JWGL token",
                 "重新执行 `bupt login --role undergraduate` 建立本科会话；mobile token 由 identity 接入。",
             ));
@@ -625,10 +625,10 @@ fn digit_runs(text: &str) -> Vec<i64> {
 
 fn score_report(value: &Value) -> CliResult<ScoreReport> {
     let Some(items) = value.as_array() else {
-        return Err(parse_error("termGPA", "返回的数据不是成绩报告列表"));
+        return Err(upstream_error("termGPA", "返回的数据不是成绩报告列表"));
     };
     let Some(report) = items.iter().find_map(Value::as_object) else {
-        return Err(parse_error("termGPA", "没有可用的成绩报告"));
+        return Err(upstream_error("termGPA", "没有可用的成绩报告"));
     };
     Ok(ScoreReport {
         student_id: text(report.get("studentID")),
@@ -755,9 +755,9 @@ fn interpret_response(response: crate::transport::Response, path: &str) -> CliRe
         return Ok(Reply::Html);
     }
     let payload: Value =
-        serde_json::from_str(trimmed).map_err(|_| parse_error(path, "返回了无法解析的 JSON"))?;
+        serde_json::from_str(trimmed).map_err(|_| upstream_error(path, "返回了无法解析的 JSON"))?;
     let Some(object) = payload.as_object() else {
-        return Err(parse_error(path, "JSON 外壳不是对象"));
+        return Err(upstream_error(path, "JSON 外壳不是对象"));
     };
     let success = match object.get("code") {
         Some(Value::String(code)) => code == "1",
@@ -866,14 +866,8 @@ fn unix_now() -> f64 {
         .unwrap_or_default()
 }
 
-fn auth_error(message: impl Into<String>, hint: impl Into<String>) -> CliError {
-    CliError::new(3, "auth", message, hint)
-}
-
 fn curriculum_error(message: &str, hint: &str) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         message,
         if hint.is_empty() {
             "该后端可能只返回当前周；不会用周次推导日期，也不会用局部日期覆盖整学期快照。"
@@ -883,14 +877,8 @@ fn curriculum_error(message: &str, hint: &str) -> CliError {
     )
 }
 
-fn parse_error(path: &str, message: &str) -> CliError {
-    upstream_error(path, message)
-}
-
 fn upstream_error(path: &str, message: &str) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         format!("本科 mobile JWGL {path}：{message}"),
         "读取保持只读；由 identity 刷新本科教务 token，不会提交 JWGL 密码。",
     )
@@ -1231,7 +1219,7 @@ mod tests {
     #[test]
     fn auth_failure_happens_before_transport() {
         let mut transport = Scripted::default();
-        let mut auth = FakeAuth::with(vec![Err(auth_error(
+        let mut auth = FakeAuth::with(vec![Err(CliError::auth(
             "missing token",
             "login --role undergraduate",
         ))]);

@@ -267,19 +267,12 @@ pub(super) fn fetch_notices_with_session(
     count: u64,
 ) -> CliResult<Value> {
     let mut renewed = false;
-    loop {
-        let result = collect_notices(types, count, |kind| {
+    retry_once_after_renewal(driver, &mut renewed, |driver| {
+        collect_notices(types, count, |kind| {
             let mut transport = ScopedTransport::new(driver, Route::portal_list(kind));
             get_page(&mut transport, &list_url(kind), "notice list")
-        });
-        match result {
-            Err(error) if !renewed && error.kind == "auth" => {
-                driver.renew(Service::Portal)?;
-                renewed = true;
-            }
-            result => return result,
-        }
-    }
+        })
+    })
 }
 
 /// Reject a blank, huge, or control-character keyword before any session use.
@@ -315,16 +308,9 @@ pub(super) fn fetch_notice_search_with_session(
         }));
     }
     let mut renewed = false;
-    loop {
-        let result = search_once(driver, keyword, count);
-        match result {
-            Err(error) if !renewed && error.kind == "auth" => {
-                driver.renew(Service::Portal)?;
-                renewed = true;
-            }
-            result => return result,
-        }
-    }
+    retry_once_after_renewal(driver, &mut renewed, |driver| {
+        search_once(driver, keyword, count)
+    })
 }
 
 fn search_once(driver: &mut dyn SessionDriver, keyword: &str, count: u64) -> CliResult<Value> {
@@ -509,19 +495,10 @@ pub(super) fn fetch_notice_detail_with_session(
     max_chars: usize,
 ) -> CliResult<Value> {
     let mut renewed = false;
-    loop {
-        let result = {
-            let mut transport = ScopedTransport::new(driver, Route::portal_detail());
-            fetch_notice_detail(&mut transport, url, max_chars)
-        };
-        match result {
-            Err(error) if !renewed && error.kind == "auth" => {
-                driver.renew(Service::Portal)?;
-                renewed = true;
-            }
-            result => return result,
-        }
-    }
+    retry_once_after_renewal(driver, &mut renewed, |driver| {
+        let mut transport = ScopedTransport::new(driver, Route::portal_detail());
+        fetch_notice_detail(&mut transport, url, max_chars)
+    })
 }
 
 /// Save every attachment of one notice page.
@@ -644,12 +621,7 @@ fn download_attachment(
 ) -> CliResult<Vec<u8>> {
     let response = send(
         transport,
-        Request {
-            method: "GET",
-            url: url.into(),
-            headers: vec![("Referer".into(), referer.into())],
-            body: Vec::new(),
-        },
+        Request::get(url.into(), vec![("Referer".into(), referer.into())], Vec::new()),
         "notice attachment",
     )
     .map_err(|error| {
@@ -658,12 +630,7 @@ fn download_attachment(
         }
         // The transport cannot tell a dead connection from a file over its
         // 8 MiB cap, so both causes are named here.
-        CliError::new(
-            4,
-            "network",
-            error.message,
-            "my.bupt.edu.cn must be reachable on the campus network, and one attachment is limited to 8 MiB; try `bupt diagnose`",
-        )
+        CliError::network(error.message, "my.bupt.edu.cn must be reachable on the campus network, and one attachment is limited to 8 MiB; try `bupt diagnose`")
     })?;
     check_status(&response, "notice attachment")?;
     if response.body.is_empty() {
@@ -701,9 +668,7 @@ fn attachment_page_error(page: &str) -> CliError {
         return page_error.take().expect("checked as a login page");
     }
     if page.contains("验证码") {
-        return CliError::new(
-            5,
-            "upstream",
+        return CliError::upstream(
             "the portal answered with a captcha page instead of the file",
             "No file was written. The portal serves an attachment only to a session that is still signed in; run `bupt login` if it expired, then rerun `bupt notices download` with the notice page URL.",
         );
@@ -711,9 +676,7 @@ fn attachment_page_error(page: &str) -> CliError {
     if let Some(error) = page_error {
         return error;
     }
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         "the portal answered with a page instead of the file",
         "No file was written. The attachment link may have expired; re-read the notice with `bupt notices show`.",
     )
@@ -731,15 +694,14 @@ fn truncate_chars(content: String, max_chars: usize) -> (String, bool) {
 pub(super) fn fetch_card(transport: &mut dyn Transport) -> CliResult<Value> {
     let response = send(
         transport,
-        Request {
-            method: "GET",
-            url: CARD_URL.into(),
-            headers: vec![
+        Request::get(
+            CARD_URL.into(),
+            vec![
                 ("Referer".into(), CARD_REFERER.into()),
                 ("X-Requested-With".into(), "XMLHttpRequest".into()),
             ],
-            body: Vec::new(),
-        },
+            Vec::new(),
+        ),
         "campus card balance",
     )?;
     check_status(&response, "campus card balance")?;
@@ -789,9 +751,7 @@ fn send(transport: &mut dyn Transport, request: Request, context: &str) -> CliRe
         if error.kind != "network" {
             return error;
         }
-        CliError::new(
-            4,
-            "network",
+        CliError::network(
             format!("portal {context} request failed"),
             "my.bupt.edu.cn must be reachable on the campus network; try `bupt diagnose`",
         )
@@ -803,12 +763,7 @@ fn send(transport: &mut dyn Transport, request: Request, context: &str) -> CliRe
 fn get_page(transport: &mut dyn Transport, url: &str, context: &str) -> CliResult<String> {
     let response = send(
         transport,
-        Request {
-            method: "GET",
-            url: url.into(),
-            headers: Vec::new(),
-            body: Vec::new(),
-        },
+        Request::get(url.into(), Vec::new(), Vec::new()),
         context,
     )?;
     check_status(&response, context)?;
@@ -832,9 +787,7 @@ fn check_status(response: &Response, context: &str) -> CliResult<()> {
     if (200..300).contains(&response.status) {
         return Ok(());
     }
-    Err(CliError::new(
-        5,
-        "upstream",
+    Err(CliError::upstream(
         format!("portal {context} failed: HTTP {}", response.status),
         "retry later; if it persists, run `bupt diagnose`",
     ))
@@ -876,18 +829,14 @@ fn page_title(html: &str) -> String {
 }
 
 fn auth_error(context: &str) -> CliError {
-    CliError::new(
-        3,
-        "auth",
+    CliError::auth(
         format!("portal session expired while fetching {context}"),
         "run `bupt login`",
     )
 }
 
 fn parse_error(context: &str, detail: &str) -> CliError {
-    CliError::new(
-        5,
-        "parse",
+    CliError::parse(
         format!("portal {context} {detail}"),
         "the portal response format may have changed; retry or run `bupt diagnose`",
     )
@@ -1270,18 +1219,7 @@ fn parse_card(text: &str) -> CliResult<Value> {
 fn raw_value(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::Null => Some(String::new()),
-        other => Some(python_str(other)),
-    }
-}
-
-fn python_str(value: &Value) -> String {
-    match value {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Number(number) => number.to_string(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+        other => Some(super::python_str(other)),
     }
 }
 
@@ -1316,14 +1254,7 @@ mod tests {
         fs::read_to_string(path).expect("read synthetic fixture")
     }
 
-    fn response(status: u16, body: impl Into<String>) -> CliResult<Response> {
-        Ok(Response {
-            status,
-            headers: Vec::new(),
-            body: body.into().into_bytes(),
-        })
-    }
-
+    use crate::transport::testing::respond_string as response;
     fn news_list_html() -> String {
         r#"<!doctype html>
 <html lang="zh-CN">
@@ -1547,7 +1478,7 @@ mod tests {
         transport.expected.push_back((
             "GET",
             CARD_URL.into(),
-            Err(CliError::new(4, "network", INTERNAL, "")),
+            Err(CliError::network(INTERNAL, "")),
         ));
         let error = fetch_card(&mut transport).unwrap_err();
         assert_eq!((error.code, error.kind), (4, "network"));

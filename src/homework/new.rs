@@ -110,9 +110,7 @@ fn cutoff(now: time::PrimitiveDateTime, days: u64) -> CliResult<time::PrimitiveD
         .and_then(|days| days.checked_mul(86_400))
         .and_then(|seconds| now.checked_sub(time::Duration::seconds(seconds)))
         .ok_or_else(|| {
-            CliError::new(
-                5,
-                "upstream",
+            CliError::upstream(
                 "--new range is too large for the local clock",
                 "Use a smaller day count.",
             )
@@ -264,17 +262,12 @@ fn note(
 mod tests {
     use super::*;
     use crate::transport::Response;
-    use crate::transport::testing::Scripted;
     use serde_json::json;
-    use std::collections::VecDeque;
 
     const TOKEN: &str = "synthetic-access-token";
     const API: &str = "https://apiucloud.bupt.edu.cn";
 
-    fn session() -> Session {
-        Session::new(TOKEN.into(), "synthetic-user".into())
-    }
-
+    use super::super::test_session as session;
     fn now() -> time::PrimitiveDateTime {
         read::local_timestamp("2026-11-18 12:00:00").expect("synthetic clock")
     }
@@ -307,21 +300,8 @@ mod tests {
         }
     }
 
-    fn scripted(entries: Vec<(&'static str, String, CliResult<Response>)>) -> Scripted {
-        Scripted {
-            expected: VecDeque::from(entries),
-            calls: Vec::new(),
-        }
-    }
-
-    fn response(status: u16, body: Value) -> CliResult<Response> {
-        Ok(Response {
-            status,
-            headers: Vec::new(),
-            body: serde_json::to_vec(&body).expect("serialize synthetic response"),
-        })
-    }
-
+    use super::super::test_response as response;
+    use crate::transport::testing::scripted;
     fn detail_url(id: &str) -> String {
         format!("{API}/ykt-site/work/detail?assignmentId={id}")
     }
@@ -383,7 +363,7 @@ mod tests {
             entries.push((
                 "GET",
                 detail_url(&format!("hw{index}")),
-                Err(CliError::new(4, "network", "synthetic detail failure", "")),
+                Err(CliError::network("synthetic detail failure", "")),
             ));
         }
         for index in (0..10).rev() {
@@ -613,7 +593,7 @@ mod tests {
         let mut transport = scripted(vec![(
             "GET",
             detail_url("hw1"),
-            Err(CliError::new(4, "network", message, "")),
+            Err(CliError::network(message, "")),
         )]);
         let payload = execute(
             items,

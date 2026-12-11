@@ -22,22 +22,11 @@ const LEGACY_SERVICE: &str = "http://yjxt.bupt.edu.cn/ULogin.aspx";
 const MENU: &str = "https://yjxt.bupt.edu.cn/Gstudent/LeftMenu.aspx?menu=00";
 
 fn scope_error(hint: &str) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
-        "研究生教务的跳转超出了已验证的 HTTPS 范围",
-        hint,
-    )
-}
-
-fn auth_error(message: impl Into<String>, hint: impl Into<String>) -> CliError {
-    CliError::new(3, "auth", message, hint)
+    CliError::upstream("研究生教务的跳转超出了已验证的 HTTPS 范围", hint)
 }
 
 fn network_error() -> CliError {
-    CliError::new(
-        4,
-        "network",
+    CliError::network(
         "研究生教务 HTTPS 请求失败",
         "检查校园网络后重试；该请求没有被自动重试。",
     )
@@ -119,7 +108,7 @@ impl<'a, 't> HttpsPageSource<'a, 't> {
         }
         let saved = identity::load_cas_cookies_for_auth(&context.config_dir, &context.cache_dir)
             .map_err(|error| {
-                auth_error(
+                CliError::auth(
                     format!("研究生系统需要可用的本地 CAS 会话：{}", error.message),
                     "运行 `bupt login --role graduate`，再重试本命令。",
                 )
@@ -211,9 +200,7 @@ impl<'a, 't> HttpsPageSource<'a, 't> {
         }
         let menu = self.page(&Url::parse(MENU).expect("static menu URL"))?;
         if parse_menu(&menu).is_empty() {
-            return Err(CliError::new(
-                5,
-                "upstream",
+            return Err(CliError::upstream(
                 "研究生菜单页没有返回内容",
                 "页面结构可能已变；重试一次。",
             ));
@@ -228,7 +215,7 @@ impl<'a, 't> HttpsPageSource<'a, 't> {
     fn ticketed_callback(&mut self, cas: Url) -> CliResult<Url> {
         let response = self.exchange(&cas)?;
         let location = Self::location(&response)?.ok_or_else(|| {
-            auth_error(
+            CliError::auth(
                 "CAS 没有签发研究生教务票据",
                 "重新执行 `bupt login --role graduate`。",
             )
@@ -261,12 +248,7 @@ impl<'a, 't> HttpsPageSource<'a, 't> {
     fn landing(&mut self, current: Url, path: &str) -> CliResult<Url> {
         let response = self.exchange(&current)?;
         let location = Self::location(&response)?.ok_or_else(|| {
-            CliError::new(
-                5,
-                "upstream",
-                "研究生教务落地页没有跳转",
-                "页面结构可能已变；重试一次。",
-            )
+            CliError::upstream("研究生教务落地页没有跳转", "页面结构可能已变；重试一次。")
         })?;
         let url = signed_url(&location, APP)
             .filter(|url| url.path() == path)
@@ -321,9 +303,7 @@ fn menu_page_url(menu: &BTreeMap<String, String>, wanted: &str) -> CliResult<Url
         .iter()
         .find(|(name, _)| name.contains(wanted))
         .ok_or_else(|| {
-            CliError::new(
-                5,
-                "upstream",
+            CliError::upstream(
                 format!("研究生菜单里找不到「{wanted}」"),
                 "页面结构可能已变；重试一次并反馈菜单结构。",
             )
@@ -385,7 +365,7 @@ impl GradPageSource for HttpsPageSource<'_, '_> {
         let menu = self
             .menu
             .as_deref()
-            .ok_or_else(|| CliError::new(5, "upstream", "研究生菜单尚未就绪", "重试一次。"))?;
+            .ok_or_else(|| CliError::upstream("研究生菜单尚未就绪", "重试一次。"))?;
         let parsed = parse_menu(menu);
         let mut pages = GradPages::default();
         if wanted.contains(&GradPage::Schedule) || wanted.contains(&GradPage::Calendar) {
@@ -398,12 +378,7 @@ impl GradPageSource for HttpsPageSource<'_, '_> {
                 .as_deref()
                 .and_then(extract_eid)
                 .ok_or_else(|| {
-                    CliError::new(
-                        5,
-                        "upstream",
-                        "课表页里找不到教学日历入口",
-                        "重试一次；页面结构可能已变。",
-                    )
+                    CliError::upstream("课表页里找不到教学日历入口", "重试一次；页面结构可能已变。")
                 })?;
             let mut url =
                 Url::parse(&format!("https://{APP}/PublicPage/TermCalender.aspx")).unwrap();

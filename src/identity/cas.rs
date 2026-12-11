@@ -10,7 +10,7 @@
 //! a failed or incomplete verification never reaches the local writer.
 
 use crate::cli::{CliError, CliResult};
-use crate::transport::{Request, Response, Transport};
+use crate::transport::{Request, Response, Transport, form_body, header_value, hex_value};
 #[cfg(test)]
 use cookie_store::CookieExpiration;
 use cookie_store::{Cookie, CookieDomain, CookieStore};
@@ -286,7 +286,7 @@ impl CasLogin {
         let request = portal_scope::cas_url(service);
         let response = send_get(transport, &mut self.cookies, &request)?;
         match response.status {
-            301 | 302 | 303 | 307 | 308 => header(&response.headers, "location")
+            301 | 302 | 303 | 307 | 308 => header_value(&response.headers, "location")
                 .filter(|location| portal_scope::matches_ticket(location, service))
                 .map(str::to_owned)
                 .ok_or_else(|| parse_error("CAS returned an unexpected portal ticket destination")),
@@ -309,7 +309,7 @@ impl CasLogin {
         }
         let response = send_get(transport, &mut self.cookies, login_url)?;
         match response.status {
-            301 | 302 | 303 | 307 | 308 => header(&response.headers, "location")
+            301 | 302 | 303 | 307 | 308 => header_value(&response.headers, "location")
                 .filter(|location| electricity_scope::matches_ticket(location, &service))
                 .map(str::to_owned)
                 .ok_or_else(|| {
@@ -504,7 +504,7 @@ pub(super) fn cas_login(
     // The ordinary form hands browsers off to the campus portal. The CLI
     // needs no portal page or cookies: only CAS issuing a ticket proves login.
     let portal_landing = post.status == 302
-        && header(&post.headers, "location")
+        && header_value(&post.headers, "location")
             .and_then(|location| location.split(['?', '#', ';']).next())
             == Some("https://uc.bupt.edu.cn/");
     if !portal_landing {
@@ -540,7 +540,7 @@ fn request_cas_service_ticket(
             response.status
         ))),
         301 | 302 | 303 | 307 | 308 => {
-            let location = header(&response.headers, "location").ok_or_else(|| {
+            let location = header_value(&response.headers, "location").ok_or_else(|| {
                 parse_error("CAS service redirect response has no Location header")
             })?;
             ticket_from_location_for(service, location)
@@ -633,12 +633,7 @@ fn send_get(
     send(
         transport,
         cookies,
-        Request {
-            method: "GET",
-            url: url.to_owned(),
-            headers: Vec::new(),
-            body: Vec::new(),
-        },
+        Request::get(url.to_owned(), Vec::new(), Vec::new()),
     )
 }
 
@@ -684,7 +679,7 @@ fn follow_get_redirects(
             if followed == MAX_CAS_REDIRECTS {
                 break;
             }
-            let location = header(&response.headers, "location")
+            let location = header_value(&response.headers, "location")
                 .ok_or_else(|| parse_error("CAS redirect response has no Location header"))?;
             let target = allowed_cas_redirect(location)?;
             response = send_get(transport, cookies, &target)?;
@@ -770,12 +765,7 @@ fn upstream_http_error(operation: &str, status: u16) -> CliError {
     } else {
         "The campus service returned an unexpected response."
     };
-    CliError::new(
-        5,
-        "upstream",
-        format!("{operation} failed with HTTP {status}"),
-        hint,
-    )
+    CliError::upstream(format!("{operation} failed with HTTP {status}"), hint)
 }
 
 fn parse_json_object(bytes: &[u8], operation: &str) -> CliResult<Value> {
@@ -797,37 +787,24 @@ fn script_or_none(value: Option<&Value>) -> Option<String> {
 }
 
 fn auth_error(message: impl Into<String>) -> CliError {
-    CliError::new(
-        3,
-        "auth",
+    CliError::auth(
         message,
         "Check the student id and password, then run `bupt login` again.",
     )
 }
 
 fn redirect_error() -> CliError {
-    CliError::new(
-        3,
-        "auth",
+    CliError::auth(
         "refusing a CAS redirect outside the approved HTTPS hosts",
         "Expected auth.bupt.edu.cn or the UCloud uclass service over HTTPS.",
     )
 }
 
 fn parse_error(message: impl Into<String>) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         message,
         "The campus service returned an unexpected response.",
     )
-}
-
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
 }
 
 fn is_login_page(url: &str, body: &str) -> bool {
@@ -928,89 +905,9 @@ fn tag_attributes(tag: &str) -> Vec<(String, String)> {
                 value = tag[value_start..index].to_owned();
             }
         }
-        attributes.push((name, decode_html_entities(&value)));
+        attributes.push((name, crate::html::decode_entities(&value)));
     }
     attributes
-}
-
-fn decode_html_entities(text: &str) -> String {
-    let mut output = String::new();
-    let mut rest = text;
-    while let Some(position) = rest.find('&') {
-        output.push_str(&rest[..position]);
-        let after = &rest[position + 1..];
-        let Some(end) = after.find(';').filter(|end| *end <= 12) else {
-            output.push('&');
-            rest = after;
-            continue;
-        };
-        let entity = &after[..end];
-        if let Some(character) = decode_entity(entity) {
-            output.push(character);
-            rest = &after[end + 1..];
-        } else {
-            output.push('&');
-            rest = after;
-        }
-    }
-    output.push_str(rest);
-    output
-}
-
-fn decode_entity(entity: &str) -> Option<char> {
-    match entity {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        "nbsp" => Some('\u{a0}'),
-        _ => {
-            if let Some(hex) = entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-            {
-                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-            } else if let Some(decimal) = entity.strip_prefix('#') {
-                decimal.parse::<u32>().ok().and_then(char::from_u32)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-fn form_body(fields: &[(&str, &str)]) -> Vec<u8> {
-    fields
-        .iter()
-        .map(|(key, value)| format!("{}={}", form_encode(key), form_encode(value)))
-        .collect::<Vec<_>>()
-        .join("&")
-        .into_bytes()
-}
-
-fn form_encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(byte as char);
-        } else if byte == b' ' {
-            encoded.push('+');
-        } else {
-            encoded.push('%');
-            encoded.push(hex_digit(byte >> 4));
-            encoded.push(hex_digit(byte & 0x0f));
-        }
-    }
-    encoded
-}
-
-fn hex_digit(value: u8) -> char {
-    match value {
-        0..=9 => char::from(b'0' + value),
-        10..=15 => char::from(b'A' + value - 10),
-        _ => unreachable!("nibble is always below 16"),
-    }
 }
 
 fn percent_decode(text: &str) -> Option<String> {
@@ -1029,15 +926,6 @@ fn percent_decode(text: &str) -> Option<String> {
         }
     }
     String::from_utf8(output).ok()
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[derive(Default)]
@@ -1066,17 +954,13 @@ impl CookieJar {
         let mut bytes = Vec::new();
         cookie_store::serde::json::save_incl_expired_and_nonpersistent(&self.0, &mut bytes)
             .map_err(|_| {
-                CliError::new(
-                    5,
-                    "upstream",
+                CliError::upstream(
                     "cannot serialize the saved CAS cookies",
                     "Run `bupt login` again to rebuild the local session.",
                 )
             })?;
         serde_json::from_slice(&bytes).map_err(|_| {
-            CliError::new(
-                5,
-                "upstream",
+            CliError::upstream(
                 "cannot encode the saved CAS cookies",
                 "Run `bupt login` again to rebuild the local session.",
             )
@@ -1090,9 +974,7 @@ impl CookieJar {
         if store.iter_any().any(|cookie| {
             !approved_cookie_domain(&cookie.domain) || !approved_cookie_path(&cookie.path)
         }) {
-            return Err(CliError::new(
-                3,
-                "auth",
+            return Err(CliError::auth(
                 "saved CAS cookies contain a scope that is not approved",
                 "Run `bupt login` again to rebuild the local session.",
             ));
@@ -1193,9 +1075,7 @@ fn approved_cookie_path(path: &cookie_store::CookiePath) -> bool {
 }
 
 fn cookie_session_error() -> CliError {
-    CliError::new(
-        3,
-        "auth",
+    CliError::auth(
         "saved CAS cookies are invalid",
         "Run `bupt login` again to rebuild the local session.",
     )
@@ -1249,17 +1129,7 @@ mod tests {
     const TICKET_URL: &str = "https://ucloud.bupt.edu.cn/uclass?ticket=ST-TEST-ONLY-TICKET-c3d4";
     const FINAL_BODY: &str = "<html><body>synthetic ucloud workspace</body></html>";
 
-    fn response(status: u16, headers: &[(&str, &str)], body: &str) -> Response {
-        Response {
-            status,
-            headers: headers
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect(),
-            body: body.as_bytes().to_vec(),
-        }
-    }
-
+    use crate::transport::testing::respond_headers as response;
     fn enqueue(
         transport: &mut Scripted,
         method: &'static str,
@@ -1277,9 +1147,7 @@ mod tests {
         transport.expected.push_back((
             method,
             url.to_owned(),
-            Err(CliError::new(
-                4,
-                "network",
+            Err(CliError::network(
                 "synthetic connection failure",
                 "Check the network connection and retry.",
             )),

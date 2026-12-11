@@ -3,7 +3,7 @@ use super::session::{Route, ScopedTransport, Service, SessionDriver};
 #[cfg(test)]
 use crate::cli::Context;
 use crate::cli::{CliError, CliResult};
-use crate::transport::{Request, Response, Transport};
+use crate::transport::{Request, Response, Transport, form_body};
 use serde_json::{Map, Value, json};
 
 const ELECTRICITY_BASE: &str = "https://app.bupt.edu.cn/buptdf/wap/default";
@@ -123,10 +123,9 @@ fn balance_output_from_data(data: &Value, target: &MeterTarget<'_>) -> Value {
 
 fn post(transport: &mut dyn Transport, path: &str, fields: &[(&str, &str)]) -> CliResult<Value> {
     let response = transport
-        .send(Request {
-            method: "POST",
-            url: request_url(path),
-            headers: vec![
+        .send(Request::post(
+            request_url(path),
+            vec![
                 ("Referer".into(), REFERER.into()),
                 ("X-Requested-With".into(), "XMLHttpRequest".into()),
                 (
@@ -134,13 +133,11 @@ fn post(transport: &mut dyn Transport, path: &str, fields: &[(&str, &str)]) -> C
                     "application/x-www-form-urlencoded".into(),
                 ),
             ],
-            body: form_body(fields),
-        })
+            form_body(fields),
+        ))
         .map_err(|error| {
             if error.kind == "network" {
-                CliError::new(
-                    4,
-                    "network",
+                CliError::network(
                     format!("electricity {path} HTTPS request failed"),
                     "app.bupt.edu.cn must be reachable; try `bupt diagnose`",
                 )
@@ -433,7 +430,7 @@ fn room_match_score(room_name: &str, room_number: &str, query: &str) -> u8 {
 
 fn string_value(value: Option<&Value>) -> String {
     match value {
-        Some(value) if python_truthy(value) => python_string(value),
+        Some(value) if python_truthy(value) => super::python_str(value),
         _ => String::new(),
     }
 }
@@ -448,9 +445,7 @@ fn check_http(response: &Response, path: &str) -> CliResult<()> {
         )));
     }
     if response.status >= 400 {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             format!("electricity {path} failed: HTTP {}", response.status),
             "retry later; if it persists, run `bupt diagnose`",
         ));
@@ -471,11 +466,11 @@ fn extract_data<'a>(payload: &'a Value, path: &str, expected: Expected) -> CliRe
     let status = object
         .get("e")
         .ok_or_else(|| parse_error(path, "response missing status field 'e'"))?;
-    let status = python_string(status);
+    let status = super::python_str(status);
     let message = object
         .get("m")
         .filter(|value| python_truthy(value))
-        .map(python_string)
+        .map(super::python_str)
         .unwrap_or_default();
 
     if AUTH_MARKERS.iter().any(|marker| message.contains(marker)) {
@@ -501,9 +496,7 @@ fn extract_data<'a>(payload: &'a Value, path: &str, expected: Expected) -> CliRe
                 "check `bupt electricity buildings` and the room number",
             ));
         }
-        return Err(CliError::new(
-            4,
-            "network",
+        return Err(CliError::network(
             format!("electricity {path} failed: {detail}"),
             "retry later; if it persists, run `bupt diagnose`",
         ));
@@ -589,17 +582,6 @@ fn python_truthy(value: &Value) -> bool {
     }
 }
 
-fn python_string(value: &Value) -> String {
-    match value {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Number(number) => number.to_string(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
-}
-
 fn round2(value: f64) -> f64 {
     // Fixed formatting follows Python's decimal tie-to-even behavior for the
     // binary value; multiplying and calling round() can differ on ties.
@@ -617,37 +599,12 @@ fn area_id(area: Area) -> i32 {
     }
 }
 
-fn form_body(fields: &[(&str, &str)]) -> Vec<u8> {
-    fields
-        .iter()
-        .map(|(key, value)| format!("{}={}", form_encode(key), form_encode(value)))
-        .collect::<Vec<_>>()
-        .join("&")
-        .into_bytes()
-}
-
-fn form_encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(byte as char);
-        } else if byte == b' ' {
-            encoded.push('+');
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
 fn auth_error(message: String) -> CliError {
-    CliError::new(3, "auth", message, "run `bupt login`")
+    CliError::auth(message, "run `bupt login`")
 }
 
 fn parse_error(path: &str, detail: &str) -> CliError {
-    CliError::new(
-        5,
-        "parse",
+    CliError::parse(
         format!("electricity {path} {detail}"),
         "the electricity response format may have changed; retry or run `bupt diagnose`",
     )
@@ -658,7 +615,7 @@ mod tests {
     use super::*;
     use crate::transport::testing::Scripted;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     fn fixture(name: &str) -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -667,23 +624,8 @@ mod tests {
         fs::read_to_string(path).expect("read synthetic fixture")
     }
 
-    fn response(status: u16, body: String) -> CliResult<Response> {
-        Ok(Response {
-            status,
-            headers: Vec::new(),
-            body: body.into_bytes(),
-        })
-    }
-
-    fn test_context(transport: &mut Scripted) -> Context<'_> {
-        Context {
-            home_dir: PathBuf::from("/bupt-test/home"),
-            config_dir: PathBuf::from("/bupt-test/config"),
-            cache_dir: PathBuf::from("/bupt-test/cache"),
-            transport,
-        }
-    }
-
+    use crate::transport::testing::respond_string as response;
+    use crate::transport::testing::test_context;
     fn target() -> MeterTarget<'static> {
         MeterTarget {
             partment_id: "fixture-partment",
@@ -896,12 +838,7 @@ mod tests {
         transport.expected.push_back((
             "POST",
             request_url("/floor"),
-            Err(CliError::new(
-                5,
-                "upstream",
-                "TEST-ONLY-INTERNAL",
-                "TEST-ONLY-HINT",
-            )),
+            Err(CliError::upstream("TEST-ONLY-INTERNAL", "TEST-ONLY-HINT")),
         ));
         let err = post(
             &mut transport,
@@ -920,7 +857,7 @@ mod tests {
         transport.expected.push_back((
             "POST",
             format!("{ELECTRICITY_BASE}/part"),
-            response(200, "not json".into()),
+            response(200, "not json".to_owned()),
         ));
         let error = {
             let mut context = test_context(&mut transport);

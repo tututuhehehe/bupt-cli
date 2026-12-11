@@ -80,7 +80,7 @@ pub(super) struct Course {
 }
 
 fn upstream(message: impl Into<String>, hint: impl Into<String>) -> CliError {
-    CliError::new(5, "upstream", message, hint)
+    CliError::upstream(message, hint)
 }
 
 fn timetable_error(message: impl Into<String>) -> CliError {

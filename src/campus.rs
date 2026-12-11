@@ -174,6 +174,17 @@ fn run_with_session(
     }
 }
 
+pub(super) fn python_str(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "None".into(),
+        serde_json::Value::Bool(true) => "True".into(),
+        serde_json::Value::Bool(false) => "False".into(),
+        serde_json::Value::Number(number) => number.to_string(),
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
 fn positive_usize(text: &str) -> Result<usize, String> {
     let value = text
         .parse::<usize>()
@@ -202,14 +213,6 @@ fn non_negative_f64(text: &str) -> Result<f64, String> {
         return Err("expected a finite non-negative number".into());
     }
     Ok(value)
-}
-
-fn outcome(data: serde_json::Value) -> Outcome {
-    Outcome {
-        data,
-        code: 0,
-        diagnostic: None,
-    }
 }
 
 fn require_session(
@@ -260,7 +263,7 @@ fn run_library(matches: &ArgMatches, context: &mut Context<'_>) -> CliResult<Out
         }
         _ => return Err(CliError::usage("library needs a subcommand")),
     };
-    Ok(outcome(data))
+    Ok(Outcome::ok(data))
 }
 
 fn run_electricity(
@@ -275,7 +278,7 @@ fn run_electricity(
             .unwrap_or("shahe");
         let area = dorm::resolve_area(requested)?;
         require_session(config_dir, session, Service::Electricity)?;
-        return Ok(outcome(electricity::get_buildings_with_session(
+        return Ok(Outcome::ok(electricity::get_buildings_with_session(
             session, area,
         )?));
     }
@@ -298,7 +301,7 @@ fn run_electricity(
     };
     let dorm = dorm::resolve_dorm(&flags, &dorm::dorm_env(), config_dir)?;
     require_session(config_dir, session, Service::Electricity)?;
-    Ok(outcome(electricity::query_with_session(
+    Ok(Outcome::ok(electricity::query_with_session(
         session, &dorm, threshold,
     )?))
 }
@@ -338,7 +341,7 @@ fn run_notices(
                 .get_one::<usize>("max-chars")
                 .expect("max-chars has a default");
             require_session(config_dir, session, Service::Portal)?;
-            return Ok(outcome(portal::fetch_notice_detail_with_session(
+            return Ok(Outcome::ok(portal::fetch_notice_detail_with_session(
                 session, &url, max_chars,
             )?));
         }
@@ -360,7 +363,7 @@ fn run_notices(
                 .get_one::<u64>("count")
                 .expect("count has a default");
             require_session(config_dir, session, Service::Portal)?;
-            return Ok(outcome(portal::fetch_notice_search_with_session(
+            return Ok(Outcome::ok(portal::fetch_notice_search_with_session(
                 session, &keyword, count,
             )?));
         }
@@ -381,7 +384,7 @@ fn run_notices(
             );
             let force = arguments.get_flag("force");
             require_session(config_dir, session, Service::Portal)?;
-            return Ok(outcome(portal::fetch_notice_download_with_session(
+            return Ok(Outcome::ok(portal::fetch_notice_download_with_session(
                 session, &url, &dir, force,
             )?));
         }
@@ -394,7 +397,7 @@ fn run_notices(
         .get_one::<u64>("count")
         .expect("count has a default");
     require_session(config_dir, session, Service::Portal)?;
-    Ok(outcome(portal::fetch_notices_with_session(
+    Ok(Outcome::ok(portal::fetch_notices_with_session(
         session,
         types.as_deref(),
         count,
@@ -403,7 +406,7 @@ fn run_notices(
 
 fn run_card(config_dir: &Path, session: &mut dyn SessionDriver) -> CliResult<Outcome> {
     require_session(config_dir, session, Service::Portal)?;
-    Ok(outcome(portal::fetch_card_with_session(session)?))
+    Ok(Outcome::ok(portal::fetch_card_with_session(session)?))
 }
 
 #[cfg(test)]

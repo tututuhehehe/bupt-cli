@@ -1,6 +1,6 @@
 use crate::cli::{CliError, CliResult, Context};
 use crate::html::{decode_entities, strip_tags};
-use crate::transport::{Request, Response};
+use crate::transport::{Request, Response, form_body};
 use serde_json::{Value, json};
 
 const OPAC_BASE: &str = "https://opac.bupt.edu.cn";
@@ -126,12 +126,7 @@ pub(super) fn library_holdings(id: &str, context: &mut Context<'_>) -> CliResult
     let url = format!("{OPAC_BASE}/bookInfo_{}.html", path_segment_encode(id));
     let response = library_send(
         context,
-        Request {
-            method: "GET",
-            url: url.clone(),
-            headers: opac_headers(OPAC_REFERER, ""),
-            body: Vec::new(),
-        },
+        Request::get(url.clone(), opac_headers(OPAC_REFERER, ""), Vec::new()),
     )?;
     if response.status == 404 || response.status >= 500 {
         return Err(CliError::usage(format!(
@@ -293,35 +288,8 @@ fn opac_headers(referer: &str, requested_with: &str) -> Vec<(String, String)> {
     ]
 }
 
-fn form_body(fields: &[(&str, &str)]) -> Vec<u8> {
-    fields
-        .iter()
-        .map(|(key, value)| format!("{}={}", form_encode(key), form_encode(value)))
-        .collect::<Vec<_>>()
-        .join("&")
-        .into_bytes()
-}
-
 fn path_segment_encode(value: &str) -> String {
-    percent_encode(value, "%20")
-}
-
-fn form_encode(value: &str) -> String {
-    percent_encode(value, "+")
-}
-
-fn percent_encode(value: &str, space: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(byte as char);
-        } else if byte == b' ' {
-            encoded.push_str(space);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
+    crate::transport::percent_encode(value, "%20")
 }
 
 fn text_body(response: &Response) -> String {
@@ -413,7 +381,7 @@ mod tests {
     use super::*;
     use crate::transport::testing::Scripted;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     fn fixture(name: &str) -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -422,23 +390,8 @@ mod tests {
         fs::read_to_string(path).expect("read synthetic fixture")
     }
 
-    fn response(status: u16, body: String) -> CliResult<Response> {
-        Ok(Response {
-            status,
-            headers: Vec::new(),
-            body: body.into_bytes(),
-        })
-    }
-
-    fn test_context(transport: &mut Scripted) -> Context<'_> {
-        Context {
-            home_dir: PathBuf::from("/bupt-test/home"),
-            config_dir: PathBuf::from("/bupt-test/config"),
-            cache_dir: PathBuf::from("/bupt-test/cache"),
-            transport,
-        }
-    }
-
+    use crate::transport::testing::respond_string as response;
+    use crate::transport::testing::test_context;
     #[test]
     fn clean_text_strips_highlight_and_decodes_entities() {
         assert_eq!(clean_text("\n\n <b>机器学习方法</b>\n\n"), "机器学习方法");
@@ -570,7 +523,7 @@ mod tests {
         transport.expected.push_back((
             "POST",
             format!("{OPAC_BASE}/dianzi.json"),
-            Err(CliError::new(4, "network", "synthetic failure", "")),
+            Err(CliError::network("synthetic failure", "")),
         ));
         let data = {
             let mut context = test_context(&mut transport);
@@ -623,7 +576,10 @@ mod tests {
             Some(hold_url.as_str())
         );
         let body = String::from_utf8_lossy(&transport.calls[1].body);
-        assert_eq!(body, format!("sid={}", form_encode(id)));
+        assert_eq!(
+            body,
+            format!("sid={}", crate::transport::percent_encode(id, "+"))
+        );
     }
 
     #[test]
@@ -633,7 +589,7 @@ mod tests {
         transport.expected.push_back((
             "POST",
             SEARCH_URL.into(),
-            Err(CliError::new(4, "network", INTERNAL, "")),
+            Err(CliError::network(INTERNAL, "")),
         ));
         let error = {
             let mut context = test_context(&mut transport);

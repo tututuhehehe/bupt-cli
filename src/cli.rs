@@ -36,6 +36,22 @@ impl CliError {
         Self::new(2, "usage", message, "Run `bupt help` for usage.")
     }
 
+    pub(crate) fn auth(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self::new(3, "auth", message, hint)
+    }
+
+    pub(crate) fn network(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self::new(4, "network", message, hint)
+    }
+
+    pub(crate) fn upstream(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self::new(5, "upstream", message, hint)
+    }
+
+    pub(crate) fn parse(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self::new(5, "parse", message, hint)
+    }
+
     pub(crate) fn pending() -> Self {
         Self::new(
             5,
@@ -50,6 +66,16 @@ pub(crate) struct Outcome {
     pub data: Value,
     pub code: u8,
     pub diagnostic: Option<String>,
+}
+
+impl Outcome {
+    pub(crate) fn ok(data: Value) -> Self {
+        Self {
+            data,
+            code: 0,
+            diagnostic: None,
+        }
+    }
 }
 
 pub(crate) struct Context<'a> {
@@ -338,18 +364,10 @@ mod tests {
         transport.expected.push_back((
             "GET",
             "https://example.invalid/expected".into(),
-            Ok(Response {
-                status: 200,
-                headers: vec![],
-                body: vec![],
-            }),
+            Ok(crate::transport::Response::new(200, vec![])),
         ));
-        let unexpected = Request {
-            method: "POST",
-            url: "https://example.invalid/unexpected".into(),
-            headers: vec![],
-            body: vec![7],
-        };
+        let unexpected =
+            Request::post("https://example.invalid/unexpected".into(), vec![], vec![7]);
         assert!(transport.send(unexpected).is_err());
         assert_eq!(transport.calls.len(), 1);
         assert_eq!(transport.calls[0].method, "POST");
@@ -383,12 +401,10 @@ mod tests {
         public.expected.push_back((
             "POST",
             "https://opac.bupt.edu.cn/search-full-result.json".into(),
-            Ok(Response {
-                status: 200,
-                headers: vec![],
-                body: br#"{"result":{"code":0},"total":0,"pageNo":1,"totalPage":0,"data":[]}"#
-                    .to_vec(),
-            }),
+            Ok(crate::transport::Response::new(
+                200,
+                br#"{"result":{"code":0},"total":0,"pageNo":1,"totalPage":0,"data":[]}"#.to_vec(),
+            )),
         ));
         assert_eq!(
             run(&args, &mut out, &mut err, &mut offline, Some(&mut public)),

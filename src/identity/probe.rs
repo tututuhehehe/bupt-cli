@@ -199,11 +199,7 @@ pub(super) fn run(matches: &ArgMatches, context: &mut Context<'_>) -> CliResult<
         started: Instant::now(),
     };
     probe.execute(context.transport);
-    Ok(Outcome {
-        data: probe.report(context),
-        code: 0,
-        diagnostic: None,
-    })
+    Ok(Outcome::ok(probe.report(context)))
 }
 
 impl ProbeRun {
@@ -248,12 +244,7 @@ impl ProbeRun {
         expected: &[u16],
         note: &str,
     ) {
-        let request = Request {
-            method: "GET",
-            url: url.to_owned(),
-            headers: base_headers(),
-            body: Vec::new(),
-        };
+        let request = Request::get(url.to_owned(), base_headers(), Vec::new());
         let (result, latency) = timed_send(transport, request);
         match result {
             Err(error) => self.add(
@@ -557,12 +548,11 @@ impl ProbeRun {
     /// `GET /chong` establishes the `app.bupt.edu.cn` cookies. The row is
     /// recorded either way and the chain still continues, as in probe.py.
     fn electricity_prime(&mut self, transport: &mut dyn Transport, cookie: &str) {
-        let request = Request {
-            method: "GET",
-            url: ELECTRICITY_LANDING.to_owned(),
-            headers: headers_with_cookie(cookie.to_owned()),
-            body: Vec::new(),
-        };
+        let request = Request::get(
+            ELECTRICITY_LANDING.to_owned(),
+            headers_with_cookie(cookie.to_owned()),
+            Vec::new(),
+        );
         let (result, latency) = timed_send(transport, request);
         match result {
             Err(error) => self.add(
@@ -1746,17 +1736,7 @@ mod tests {
             .expect("valid diagnose arguments")
     }
 
-    fn response(status: u16, headers: &[(&str, &str)], body: &str) -> Response {
-        Response {
-            status,
-            headers: headers
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect(),
-            body: body.as_bytes().to_vec(),
-        }
-    }
-
+    use crate::transport::testing::respond_headers as response;
     fn enqueue(transport: &mut Scripted, method: &'static str, url: &str, response: Response) {
         transport
             .expected
@@ -1933,9 +1913,9 @@ mod tests {
     #[test]
     fn transport_failures_are_reported_as_auth_unreachable_or_upstream() {
         for (error, expected) in [
-            (CliError::new(3, "auth", "synthetic", ""), "auth:"),
-            (CliError::new(4, "network", "synthetic", ""), "unreachable:"),
-            (CliError::new(5, "upstream", "synthetic", ""), "upstream:"),
+            (CliError::auth("synthetic", ""), "auth:"),
+            (CliError::network("synthetic", ""), "unreachable:"),
+            (CliError::upstream("synthetic", ""), "upstream:"),
         ] {
             let sandbox = Sandbox::new();
             seed_native(&sandbox, None);

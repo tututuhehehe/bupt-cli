@@ -122,7 +122,7 @@ fn run_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcom
             "update" => update_schedule(ctx),
             "calendar" => {
                 let selected = current_selection(ctx, local_today()?, false)?;
-                Ok(outcome(calendar_payload(&selected)))
+                Ok(Outcome::ok(calendar_payload(&selected)))
             }
             "export" => export_schedule(sub, ctx),
             _ => Err(CliError::usage(format!(
@@ -135,7 +135,7 @@ fn run_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcom
     let selected = current_selection(ctx, today, false)?;
     let snapshot = &selected.snapshot;
     if matches.get_flag("raw") {
-        return Ok(outcome(json!({
+        return Ok(Outcome::ok(json!({
             "term": snapshot.term,
             "role": snapshot.role,
             "from_cache": selected.from_cache,
@@ -173,7 +173,7 @@ fn run_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcom
     };
 
     let sessions = occurrences(snapshot, start, end);
-    Ok(outcome(json!({
+    Ok(Outcome::ok(json!({
         "term": snapshot.term,
         "role": snapshot.role,
         "from_cache": selected.from_cache,
@@ -190,7 +190,7 @@ fn update_schedule(ctx: &mut Context<'_>) -> CliResult<Outcome> {
     let snapshot = &selected.snapshot;
     let (start, end) =
         term_bounds(snapshot).ok_or_else(|| refresh_failed("刷新结果没有可用的学期日期范围"))?;
-    Ok(outcome(json!({
+    Ok(Outcome::ok(json!({
         "updated": true,
         "role": snapshot.role,
         "source": snapshot.source,
@@ -229,7 +229,7 @@ fn run_exams_with_mobile(
     let weeks = client.exam_weeks()?;
     let exams = client.exam_schedule()?;
     let arrangements = client.exam_course_schedule()?;
-    Ok(outcome(mobile_jwgl::exams_payload(
+    Ok(Outcome::ok(mobile_jwgl::exams_payload(
         &weeks,
         &exams,
         &arrangements,
@@ -247,14 +247,12 @@ fn run_exams_with_source(
     }
     let pages = source.collect(&[graduate::GradPage::Exams])?;
     let html = pages.exams.ok_or_else(|| {
-        CliError::new(
-            5,
-            "upstream",
+        CliError::upstream(
             "研究生考试页面缺失，无法读取考试安排",
             "重试一次；不会伪造考试日期、场次或地点。",
         )
     })?;
-    graduate::parse_exams(&html).map(outcome)
+    graduate::parse_exams(&html).map(Outcome::ok)
 }
 
 fn run_scores(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcome> {
@@ -272,7 +270,7 @@ fn run_scores_with_mobile(
 ) -> CliResult<Outcome> {
     let mut client = mobile_jwgl::MobileJwglClient::new(transport, auth);
     let report = client.score_report()?;
-    mobile_jwgl::scores_payload(&report, semester).map(outcome)
+    mobile_jwgl::scores_payload(&report, semester).map(Outcome::ok)
 }
 
 fn run_classrooms(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcome> {
@@ -293,7 +291,7 @@ fn run_classrooms_with_mobile(
 ) -> CliResult<Outcome> {
     let mut client = mobile_jwgl::MobileJwglClient::new(transport, auth);
     let data = client.today_classrooms(campus)?;
-    Ok(outcome(mobile_jwgl::classrooms_payload(campus, &data)))
+    Ok(Outcome::ok(mobile_jwgl::classrooms_payload(campus, &data)))
 }
 
 fn require_undergraduate(role: Role, command: &str) -> CliResult<()> {
@@ -309,20 +307,10 @@ fn require_undergraduate(role: Role, command: &str) -> CliResult<()> {
 }
 
 fn pending_remote(label: &str) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         format!("{label}尚未接通；本批次只完成本地身份与数据源校验"),
         "等待注入教务响应后接入远端取数。",
     )
-}
-
-fn outcome(data: Value) -> Outcome {
-    Outcome {
-        data,
-        code: 0,
-        diagnostic: None,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -504,7 +492,7 @@ fn save_snapshot(path: &Path, snapshot: &Snapshot) -> CliResult<()> {
         "calendar": calendar,
     });
     let bytes = serde_json::to_vec_pretty(&payload)
-        .map_err(|_| CliError::new(5, "upstream", "cannot serialize refreshed timetable", ""))?;
+        .map_err(|_| CliError::upstream("cannot serialize refreshed timetable", ""))?;
     write_atomically(path, &bytes, "timetable snapshot")
 }
 
@@ -518,17 +506,13 @@ fn write_atomically(path: &Path, bytes: &[u8], label: &str) -> CliResult<()> {
 
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(CliError::new(
-                5,
-                "upstream",
+            return Err(CliError::upstream(
                 format!("refusing to replace a symlink at the {label} path"),
                 "Remove the symlink manually; the link and its target were left untouched.",
             ));
         }
         Ok(metadata) if !metadata.file_type().is_file() => {
-            return Err(CliError::new(
-                5,
-                "upstream",
+            return Err(CliError::upstream(
                 format!("refusing to replace a non-regular {label}"),
                 "The existing path was left untouched.",
             ));
@@ -555,9 +539,7 @@ fn write_atomically(path: &Path, bytes: &[u8], label: &str) -> CliResult<()> {
     let aliases = same_existing_file(temporary.path(), path)
         .map_err(|error| atomic_write_error(label, "compare source and target", &error))?;
     if aliases {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             format!("refusing to replace the {label}: source and target are the same file"),
             "The existing file was left untouched.",
         ));
@@ -570,9 +552,7 @@ fn write_atomically(path: &Path, bytes: &[u8], label: &str) -> CliResult<()> {
 }
 
 fn atomic_write_error(label: &str, action: &str, error: &std::io::Error) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         format!("cannot {action} for the {label}: {error}"),
         "The previous file was left untouched.",
     )
@@ -669,9 +649,7 @@ fn snapshot_covers(snapshot: &Snapshot, day: Date) -> bool {
 }
 
 fn refresh_failed(message: impl Into<String>) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         format!("课表刷新结果不可用：{}", message.into()),
         "保留上一份快照；不会用它生成课表或日历。",
     )
@@ -744,7 +722,7 @@ fn export_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Out
         reveal(&out);
     }
 
-    Ok(outcome(json!({
+    Ok(Outcome::ok(json!({
         "term": snapshot.term,
         "from_cache": selected.from_cache,
         "courses": snapshot.courses.len(),
@@ -899,9 +877,7 @@ fn normalize_clock(text: &str) -> Option<String> {
 }
 
 fn export_error(course: &str, detail: impl Into<String>) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         format!("无法生成完整课表日历：课程「{course}」{}", detail.into()),
         "运行 `bupt schedule update` 重新获取完整课表；不会生成半份日历或覆盖已有 .ics。",
     )
@@ -1301,9 +1277,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 
 fn local_today() -> CliResult<Date> {
     let local = time::OffsetDateTime::now_local().map_err(|_| {
-        CliError::new(
-            5,
-            "upstream",
+        CliError::upstream(
             "无法确定本机日期，不能确认当前学期",
             "检查系统时区设置后重试。",
         )
@@ -1732,9 +1706,7 @@ mod tests {
         );
         save_snapshot(&cache_file(&cache), &foreign).unwrap();
         let before = read_bytes(&cache_file(&cache));
-        let mut source = FakeSource::with(vec![Err(CliError::new(
-            5,
-            "upstream",
+        let mut source = FakeSource::with(vec![Err(CliError::upstream(
             "synthetic refresh failure",
             "",
         ))]);
@@ -1855,12 +1827,7 @@ mod tests {
 
     #[test]
     fn failed_incomplete_or_out_of_term_refresh_preserves_the_old_snapshot() {
-        let failed = Err(CliError::new(
-            5,
-            "upstream",
-            "synthetic refresh failure",
-            "",
-        ));
+        let failed = Err(CliError::upstream("synthetic refresh failure", ""));
         let incomplete = Ok({
             let mut snapshot = fresh();
             snapshot.courses[0]["time_start"] = json!("");
@@ -1948,9 +1915,7 @@ mod tests {
         assert_eq!(selected.snapshot.courses[0]["name"], json!("手动刷新课程"));
 
         let before = read_bytes(&cache_file(&cache));
-        let mut failing = FakeSource::with(vec![Err(CliError::new(
-            5,
-            "upstream",
+        let mut failing = FakeSource::with(vec![Err(CliError::upstream(
             "synthetic forced refresh failure",
             "",
         ))]);
@@ -2403,11 +2368,10 @@ mod tests {
         transport.expected.push_back((
             "POST",
             "https://jwglweixin.bupt.edu.cn/bjyddx/student/termGPA".into(),
-            Ok(Response {
-                status: 401,
-                headers: vec![],
-                body: b"synthetic-secret".to_vec(),
-            }),
+            Ok(crate::transport::Response::new(
+                401,
+                b"synthetic-secret".to_vec(),
+            )),
         ));
         let mut auth = mobile_jwgl::NativeMobileJwglAuth::new("TEST-ONLY-TOKEN".into());
         let error = match run_scores_with_mobile(&mut transport, &mut auth, None) {

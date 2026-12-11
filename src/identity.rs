@@ -242,11 +242,11 @@ fn login_arguments(matches: &ArgMatches) -> CliResult<LoginRequest> {
 fn run_status(context: &mut Context<'_>) -> CliResult<Outcome> {
     let account = load_profile(&context.config_dir)?;
     let session = load_session(&context.cache_dir, account.as_ref());
-    Ok(Outcome {
-        data: status_document(context, account.as_ref(), &session),
-        code: 0,
-        diagnostic: None,
-    })
+    Ok(Outcome::ok(status_document(
+        context,
+        account.as_ref(),
+        &session,
+    )))
 }
 
 fn load_account(config_dir: &Path) -> CliResult<Option<LocalProfile>> {
@@ -254,9 +254,7 @@ fn load_account(config_dir: &Path) -> CliResult<Option<LocalProfile>> {
     let config = match fs::read(&path) {
         Ok(bytes) => {
             let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
-                CliError::new(
-                    3,
-                    "auth",
+                CliError::auth(
                     "cannot parse the local credentials file",
                     "Fix credentials.json and run `bupt login` again.",
                 )
@@ -264,9 +262,7 @@ fn load_account(config_dir: &Path) -> CliResult<Option<LocalProfile>> {
             match value {
                 Value::Object(object) => object,
                 _ => {
-                    return Err(CliError::new(
-                        3,
-                        "auth",
+                    return Err(CliError::auth(
                         "the local credentials file must contain a JSON object",
                         "Fix credentials.json and run `bupt login` again.",
                     ));
@@ -275,9 +271,7 @@ fn load_account(config_dir: &Path) -> CliResult<Option<LocalProfile>> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
         Err(_) => {
-            return Err(CliError::new(
-                3,
-                "auth",
+            return Err(CliError::auth(
                 "cannot read the local credentials file",
                 "Check credentials.json permissions/content, then run `bupt login` again.",
             ));
@@ -330,9 +324,7 @@ pub(crate) fn load_profile(config_dir: &Path) -> CliResult<Option<LocalProfile>>
 pub(crate) fn require_authenticated_profile(config_dir: &Path) -> CliResult<LocalProfile> {
     match load_profile(config_dir)? {
         Some(profile) if profile.has_password() => Ok(profile),
-        _ => Err(CliError::new(
-            3,
-            "auth",
+        _ => Err(CliError::auth(
             "BUPT credentials are not configured",
             "Run `bupt login` to save credentials.json.",
         )),
@@ -749,11 +741,9 @@ fn run_logout(context: &mut Context<'_>) -> CliResult<Outcome> {
 
     let removed = remove_owned_file(&session_path, "session cache")?;
     remove_owned_file(&credentials_path, "credentials file")?;
-    Ok(Outcome {
-        data: json!({"removed": removed, "path": path_string(&session_path)}),
-        code: 0,
-        diagnostic: None,
-    })
+    Ok(Outcome::ok(
+        json!({"removed": removed, "path": path_string(&session_path)}),
+    ))
 }
 
 fn ensure_removable(path: &Path, label: &str) -> CliResult<()> {
@@ -761,26 +751,20 @@ fn ensure_removable(path: &Path, label: &str) -> CliResult<()> {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => {
-            return Err(CliError::new(
-                3,
-                "auth",
+            return Err(CliError::auth(
                 format!("cannot inspect the local {label}"),
                 "Check the file permissions.",
             ));
         }
     };
     if metadata.file_type().is_symlink() {
-        return Err(CliError::new(
-            3,
-            "auth",
+        return Err(CliError::auth(
             format!("refusing to remove a symlink at the local {label} path"),
             "Remove the symlink manually, then run `bupt logout` again.",
         ));
     }
     if !metadata.file_type().is_file() {
-        return Err(CliError::new(
-            3,
-            "auth",
+        return Err(CliError::auth(
             format!("refusing to remove a non-regular local {label}"),
             "Remove it manually, then run `bupt logout` again.",
         ));
@@ -792,9 +776,7 @@ fn remove_owned_file(path: &Path, label: &str) -> CliResult<bool> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(CliError::new(
-            3,
-            "auth",
+        Err(_) => Err(CliError::auth(
             format!("cannot delete the local {label}"),
             "Check the file permissions.",
         )),

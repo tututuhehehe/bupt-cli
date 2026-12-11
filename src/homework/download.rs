@@ -81,19 +81,15 @@ pub(super) fn execute_download(
         }
     }
 
-    Ok(Outcome {
-        data: json!({
-            "assignment_id": assignment_id,
-            "title": detail.title,
-            "dir": path_string(&dir),
-            "saved": saved,
-            "skipped": skipped,
-            "count_saved": saved.len(),
-            "count_skipped": skipped.len(),
-        }),
-        code: 0,
-        diagnostic: None,
-    })
+    Ok(Outcome::ok(json!({
+        "assignment_id": assignment_id,
+        "title": detail.title,
+        "dir": path_string(&dir),
+        "saved": saved,
+        "skipped": skipped,
+        "count_saved": saved.len(),
+        "count_skipped": skipped.len(),
+    })))
 }
 
 fn attachment_title(attachment: &Attachment, index: usize) -> String {
@@ -125,12 +121,11 @@ fn download_body(transport: &mut dyn Transport, source: &str) -> CliResult<Vec<u
         return Err(source_error());
     }
     for redirects in 0..=MAX_REDIRECTS {
-        let response = transport.send(Request {
-            method: "GET",
-            url: current.as_str().to_owned(),
-            headers: vec![("User-Agent".into(), USER_AGENT.into())],
-            body: Vec::new(),
-        })?;
+        let response = transport.send(Request::get(
+            current.as_str().to_owned(),
+            vec![("User-Agent".into(), USER_AGENT.into())],
+            Vec::new(),
+        ))?;
         if (300..400).contains(&response.status) {
             if redirects == MAX_REDIRECTS {
                 return Err(redirect_error("too many download redirects"));
@@ -184,18 +179,14 @@ fn allowed_source(url: &Url) -> bool {
 }
 
 fn source_error() -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         "download source is not an allowlisted absolute HTTPS URL",
         "No file was written. Refresh the assignment with `homework show` and retry.",
     )
 }
 
 fn redirect_error(message: &str) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         format!("download redirect rejected: {message}"),
         "No file was written. The source did not stay on the allowlisted HTTPS host.",
     )
@@ -203,16 +194,12 @@ fn redirect_error(message: &str) -> CliError {
 
 fn download_http_error(status: u16) -> CliError {
     if (400..600).contains(&status) {
-        CliError::new(
-            5,
-            "upstream",
+        CliError::upstream(
             format!("download source was explicitly refused with HTTP {status}"),
             "The signed download URL may have expired. Retry `homework download`.",
         )
     } else {
-        CliError::new(
-            4,
-            "network",
+        CliError::network(
             format!("download source failed with HTTP {status}"),
             "The command did not retry.",
         )
@@ -224,25 +211,14 @@ mod tests {
     use super::*;
     use crate::transport::testing::Scripted;
     use serde_json::Value;
-    use std::collections::VecDeque;
     use std::fs;
 
     const ASSIGNMENT: &str = "1000000000000000001";
-    const TOKEN: &str = "synthetic-access-token";
     const API: &str = "https://apiucloud.bupt.edu.cn";
     const FILE: &str = "https://fileucloud.bupt.edu.cn/ucloud/document";
 
-    fn session() -> Session {
-        Session::new(TOKEN.into(), "synthetic-user".into())
-    }
-
-    fn scripted(entries: Vec<(&'static str, String, CliResult<Response>)>) -> Scripted {
-        Scripted {
-            expected: VecDeque::from(entries),
-            calls: Vec::new(),
-        }
-    }
-
+    use super::super::test_session as session;
+    use crate::transport::testing::scripted;
     fn response(status: u16, body: &[u8]) -> CliResult<Response> {
         Ok(Response {
             status,
@@ -622,7 +598,7 @@ mod tests {
             (
                 "GET",
                 format!("{FILE}/keep.txt"),
-                Err(CliError::new(4, "network", "synthetic disconnect", "")),
+                Err(CliError::network("synthetic disconnect", "")),
             ),
         ]);
 

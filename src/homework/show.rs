@@ -7,7 +7,7 @@
 use super::detail::{self, Attachment, Detail};
 use super::read::Session;
 use super::text;
-use crate::cli::{CliError, CliResult, Context, Outcome};
+use crate::cli::{CliResult, Context, Outcome};
 use crate::transport::Transport;
 use clap::ArgMatches;
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ pub(super) fn execute_show(
 ) -> CliResult<Outcome> {
     let secrets = [session.access_token.as_str()];
     execute_show_inner(assignment_id, course_id, session, transport)
-        .map_err(|error| redact_error(error, &secrets))
+        .map_err(|error| text::redact_error(error, &secrets))
 }
 
 fn execute_show_inner(
@@ -135,11 +135,7 @@ fn execute_show_inner(
     if let Some(error) = submit_view_error {
         assignment["submit_view_error"] = Value::String(error);
     }
-    Ok(Outcome {
-        data: json!({"assignment": assignment}),
-        code: 0,
-        diagnostic: None,
-    })
+    Ok(Outcome::ok(json!({"assignment": assignment})))
 }
 
 fn lookup_submitted_at(
@@ -269,46 +265,20 @@ fn now_epoch_seconds() -> i64 {
         .map_or(0, |duration| duration.as_secs() as i64)
 }
 
-fn redact_error(mut error: CliError, secrets: &[&str]) -> CliError {
-    error.message = text::redact(error.message, secrets);
-    error.hint = text::redact(error.hint, secrets);
-    error
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::Response;
+    use crate::cli::CliError;
     use crate::transport::testing::Scripted;
     use serde_json::json;
-    use std::collections::VecDeque;
 
     const ASSIGNMENT: &str = "1000000000000000001";
     const TOKEN: &str = "synthetic-access-token";
     const API: &str = "https://apiucloud.bupt.edu.cn";
 
-    fn session() -> Session {
-        Session {
-            access_token: TOKEN.into(),
-            user_id: "synthetic-user".into(),
-        }
-    }
-
-    fn response(status: u16, body: Value) -> CliResult<Response> {
-        Ok(Response {
-            status,
-            headers: Vec::new(),
-            body: serde_json::to_vec(&body).expect("serialize synthetic response"),
-        })
-    }
-
-    fn scripted(entries: Vec<(&'static str, String, CliResult<Response>)>) -> Scripted {
-        Scripted {
-            expected: VecDeque::from(entries),
-            calls: Vec::new(),
-        }
-    }
-
+    use super::super::test_response as response;
+    use super::super::test_session as session;
+    use crate::transport::testing::scripted;
     fn detail_url() -> String {
         format!("{API}/ykt-site/work/detail?assignmentId={ASSIGNMENT}")
     }
@@ -517,7 +487,7 @@ mod tests {
             (
                 "GET",
                 submit_view_url(),
-                Err(CliError::new(4, "network", long_error, "synthetic hint")),
+                Err(CliError::network(long_error, "synthetic hint")),
             ),
             (
                 "GET",
@@ -661,9 +631,7 @@ mod tests {
         let mut transport = scripted(vec![(
             "GET",
             detail_url(),
-            Err(CliError::new(
-                4,
-                "network",
+            Err(CliError::network(
                 "synthetic transport unavailable",
                 "synthetic hint",
             )),

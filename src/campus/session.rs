@@ -258,12 +258,7 @@ impl<'a, 't> ElectricitySession<'a, 't> {
     }
 
     fn get(&mut self, url: &str) -> CliResult<Response> {
-        self.exchange(Request {
-            method: "GET",
-            url: url.into(),
-            headers: vec![],
-            body: vec![],
-        })
+        self.exchange(Request::get(url.into(), vec![], vec![]))
     }
 
     fn sign_in(&mut self) -> CliResult<()> {
@@ -302,9 +297,7 @@ impl<'a, 't> ElectricitySession<'a, 't> {
             && electricity_scope::app_redirect(next)
                 .is_some_and(|url| electricity_scope::sign_in(&url) == Some(SignIn::Login))
         {
-            return Err(CliError::new(
-                3,
-                "auth",
+            return Err(CliError::auth(
                 "electricity service did not accept the CAS ticket",
                 "No password was sent.",
             ));
@@ -339,9 +332,7 @@ impl SessionDriver for ElectricitySession<'_, '_> {
         if self.cas.is_none() {
             let cas = identity::load_owned_cas_session(self.context)?;
             if !cas.has_usable_cookies() {
-                return Err(CliError::new(
-                    3,
-                    "auth",
+                return Err(CliError::auth(
                     "the saved CAS session has no usable cookies",
                     "Run `bupt login`, then try again.",
                 ));
@@ -365,9 +356,7 @@ impl SessionDriver for ElectricitySession<'_, '_> {
             return Err(campus_scope_error());
         }
         if self.renewed {
-            return Err(CliError::new(
-                3,
-                "auth",
+            return Err(CliError::auth(
                 "the electricity session could not be renewed",
                 "No password was sent; verify the saved campus session.",
             ));
@@ -380,32 +369,21 @@ impl SessionDriver for ElectricitySession<'_, '_> {
 }
 
 fn campus_scope_error() -> CliError {
-    CliError::new(
-        5,
-        "upstream",
-        "request is outside the electricity session scope",
-        "",
-    )
+    CliError::upstream("request is outside the electricity session scope", "")
 }
 
 fn check_electricity_landing(status: u16) -> CliResult<()> {
     match status {
         200..=299 => Ok(()),
-        401 | 403 => Err(CliError::new(
-            3,
-            "auth",
+        401 | 403 => Err(CliError::auth(
             "electricity landing rejected the saved session",
             "No password was sent.",
         )),
-        301 | 302 | 303 | 307 | 308 => Err(CliError::new(
-            5,
-            "upstream",
+        301 | 302 | 303 | 307 | 308 => Err(CliError::upstream(
             "electricity landing returned an unverified redirect",
             "Confirm the app's campus-network sign-in flow; no redirect was followed.",
         )),
-        _ => Err(CliError::new(
-            5,
-            "upstream",
+        _ => Err(CliError::upstream(
             format!("electricity landing returned HTTP {status}"),
             "",
         )),
@@ -436,9 +414,7 @@ fn scoped_request(
     request: Request,
 ) -> CliResult<Response> {
     if !route.accepts(&request) {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             format!("campus request left its scoped route: {}", route.describe()),
             "",
         ));
@@ -520,12 +496,7 @@ mod tests {
         assert!(!Route::portal_card().accepts(&card));
 
         let search = portal::search_url("奖学金", "1155").unwrap();
-        let search_request = Request {
-            method: "GET",
-            url: search,
-            headers: Vec::new(),
-            body: Vec::new(),
-        };
+        let search_request = Request::get(search, Vec::new(), Vec::new());
         assert!(Route::portal_search().accepts(&search_request));
         assert!(!Route::portal_search().accepts(&portal_list_request(NoticeType::Notice)));
 
@@ -537,12 +508,11 @@ mod tests {
 
         // An attachment is fetched only with the notice page as its referer.
         let attachment = "http://my.bupt.edu.cn/system/_content/download.jsp?urltype=news.DownloadAttachUrl&owner=1664271694&wbfileid=3251628";
-        let mut download = Request {
-            method: "GET",
-            url: attachment.into(),
-            headers: vec![("Referer".into(), DETAIL_PAGE.into())],
-            body: Vec::new(),
-        };
+        let mut download = Request::get(
+            attachment.into(),
+            vec![("Referer".into(), DETAIL_PAGE.into())],
+            Vec::new(),
+        );
         assert!(Route::portal_download().accepts(&download));
         // The same request without its referer is what the portal answers with
         // a captcha page, so it must never be sent.
@@ -563,12 +533,11 @@ mod tests {
         // A notice page is not an attachment, and the detail route is not a
         // download route: the two never overlap.
         assert!(!Route::portal_download().accepts(&portal_list_request(NoticeType::Notice)));
-        assert!(!Route::portal_detail().accepts(&Request {
-            method: "GET",
-            url: attachment.into(),
-            headers: Vec::new(),
-            body: Vec::new(),
-        }));
+        assert!(!Route::portal_detail().accepts(&Request::get(
+            attachment.into(),
+            Vec::new(),
+            Vec::new()
+        )));
     }
 
     #[cfg(unix)]
@@ -761,10 +730,9 @@ mod tests {
 
     #[test]
     fn electricity_route_rejects_credentials_and_other_destinations() {
-        let mut request = Request {
-            method: "POST",
-            url: electricity::request_url("/part"),
-            headers: vec![
+        let mut request = Request::post(
+            electricity::request_url("/part"),
+            vec![
                 ("Referer".into(), electricity::REFERER.into()),
                 ("X-Requested-With".into(), "XMLHttpRequest".into()),
                 (
@@ -772,8 +740,8 @@ mod tests {
                     "application/x-www-form-urlencoded".into(),
                 ),
             ],
-            body: b"areaid=2".to_vec(),
-        };
+            b"areaid=2".to_vec(),
+        );
         assert!(Route::electricity_buildings().accepts(&request));
         request.url = electricity::request_url("/search");
         assert!(!Route::electricity_buildings().accepts(&request));

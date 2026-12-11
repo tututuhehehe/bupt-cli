@@ -109,9 +109,7 @@ impl SessionDriver for PortalSession<'_, '_> {
             };
             if let Some(service) = portal_scope::service_from_cas(location) {
                 if used_ticket {
-                    return Err(CliError::new(
-                        3,
-                        "auth",
+                    return Err(CliError::auth(
                         "portal rejected the saved CAS session",
                         "Run `bupt login` if the session has expired.",
                     ));
@@ -129,9 +127,7 @@ impl SessionDriver for PortalSession<'_, '_> {
             let next = base.join(location).map_err(|_| scope_error())?;
             url = portal_scope::canonical_request(next.as_str()).ok_or_else(scope_error)?;
         }
-        Err(CliError::new(
-            5,
-            "upstream",
+        Err(CliError::upstream(
             "too many portal redirects",
             "No further portal request was made.",
         ))
@@ -142,9 +138,7 @@ impl SessionDriver for PortalSession<'_, '_> {
             return Err(scope_error());
         }
         if self.renewed {
-            return Err(CliError::new(
-                3,
-                "auth",
+            return Err(CliError::auth(
                 "portal session could not be renewed",
                 "No password was sent.",
             ));
@@ -168,9 +162,7 @@ fn redirect(response: &Response) -> CliResult<Option<&str>> {
 }
 
 fn scope_error() -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         "portal request or redirect is outside the approved portal scope",
         "Only my.bupt.edu.cn notice pages are requested. CAS stays on HTTPS.",
     )

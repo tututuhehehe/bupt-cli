@@ -113,11 +113,7 @@ pub(crate) fn run(
         "courses" => {
             let session = load_read_session(context)?;
             let courses = read::fetch_courses(context.transport, &session)?;
-            Ok(Outcome {
-                data: read::courses_json(&courses),
-                code: 0,
-                diagnostic: None,
-            })
+            Ok(Outcome::ok(read::courses_json(&courses)))
         }
         "homework" => run_homework(matches, context),
         _ => Err(CliError::pending()),
@@ -162,11 +158,7 @@ fn run_homework_list(matches: &ArgMatches, context: &mut Context<'_>) -> CliResu
     if undone {
         let overview = read::fetch_undone(context.transport, &session)?;
         if new_days.is_none() {
-            return Ok(Outcome {
-                data: read::undone_json(overview, limit, now),
-                code: 0,
-                diagnostic: None,
-            });
+            return Ok(Outcome::ok(read::undone_json(overview, limit, now)));
         }
         let filters = read::ListFilters {
             undone: true,
@@ -202,36 +194,25 @@ fn finish_list(
     context: &mut Context<'_>,
 ) -> CliResult<Outcome> {
     if let Some(days) = filters.new_days {
-        return Ok(Outcome {
-            data: new::execute(
-                items,
-                method,
-                filters,
-                limit,
-                days,
-                now,
-                session,
-                context.transport,
-            )?,
-            code: 0,
-            diagnostic: None,
-        });
+        return Ok(Outcome::ok(new::execute(
+            items,
+            method,
+            filters,
+            limit,
+            days,
+            now,
+            session,
+            context.transport,
+        )?));
     }
-    Ok(Outcome {
-        data: read::homework_list_json(items, method, filters, limit, now),
-        code: 0,
-        diagnostic: None,
-    })
+    Ok(Outcome::ok(read::homework_list_json(
+        items, method, filters, limit, now,
+    )))
 }
 
 fn local_now() -> CliResult<time::PrimitiveDateTime> {
     let now = time::OffsetDateTime::now_local().map_err(|_| {
-        CliError::new(
-            5,
-            "upstream",
-            "cannot determine the local time for homework deadlines",
-            "",
-        )
+        CliError::upstream("cannot determine the local time for homework deadlines", "")
     })?;
     Ok(time::PrimitiveDateTime::new(now.date(), now.time()))
 }
@@ -241,9 +222,7 @@ fn require_read_profile(context: &Context<'_>) -> CliResult<()> {
         .role()
         .is_none()
     {
-        return Err(CliError::new(
-            3,
-            "auth",
+        return Err(CliError::auth(
             "the saved credentials have no academic role",
             "Run `bupt login` with an explicit role.",
         ));
@@ -255,4 +234,21 @@ fn load_read_session(context: &mut Context<'_>) -> CliResult<read::Session> {
     require_read_profile(context)?;
     let (access_token, user_id) = identity::require_ucloud_session(context)?;
     Ok(read::Session::new(access_token, user_id))
+}
+
+#[cfg(test)]
+pub(crate) fn test_session() -> read::Session {
+    read::Session::new("synthetic-access-token".into(), "synthetic-user".into())
+}
+
+#[cfg(test)]
+pub(crate) fn test_response(
+    status: u16,
+    body: serde_json::Value,
+) -> CliResult<crate::transport::Response> {
+    Ok(crate::transport::Response {
+        status,
+        headers: Vec::new(),
+        body: serde_json::to_vec(&body).expect("serialize synthetic response"),
+    })
 }

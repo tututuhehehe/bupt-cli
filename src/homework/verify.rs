@@ -82,7 +82,7 @@ pub(super) fn execute_verify_with(
         sleep,
         &secrets,
     )
-    .map_err(|error| redact_error(error, &secrets))
+    .map_err(|error| text::redact_error(error, &secrets))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -384,46 +384,20 @@ fn verification_payload(verification: Value) -> CliResult<Outcome> {
     })
 }
 
-fn redact_error(mut error: CliError, secrets: &[&str]) -> CliError {
-    error.message = text::redact(error.message, secrets);
-    error.hint = text::redact(error.hint, secrets);
-    error
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transport::Response;
     use crate::transport::testing::Scripted;
     use serde_json::json;
-    use std::collections::VecDeque;
 
     const ASSIGNMENT: &str = "1000000000000000005";
     const TOKEN: &str = "synthetic-access-token";
     const API: &str = "https://apiucloud.bupt.edu.cn";
 
-    fn session() -> Session {
-        Session {
-            access_token: TOKEN.into(),
-            user_id: "synthetic-user".into(),
-        }
-    }
-
-    fn response(status: u16, body: Value) -> CliResult<Response> {
-        Ok(Response {
-            status,
-            headers: Vec::new(),
-            body: serde_json::to_vec(&body).expect("serialize synthetic response"),
-        })
-    }
-
-    fn scripted(entries: Vec<(&'static str, String, CliResult<Response>)>) -> Scripted {
-        Scripted {
-            expected: VecDeque::from(entries),
-            calls: Vec::new(),
-        }
-    }
-
+    use super::super::test_response as response;
+    use super::super::test_session as session;
+    use crate::transport::testing::scripted;
     fn detail_url() -> String {
         format!("{API}/ykt-site/work/detail?assignmentId={ASSIGNMENT}")
     }
@@ -718,7 +692,7 @@ mod tests {
             entries.push((
                 "GET",
                 submit_view_url(),
-                Err(CliError::new(5, "upstream", long_message.clone(), "")),
+                Err(CliError::upstream(long_message.clone(), "")),
             ));
             entries.push(("GET", courses_url(), courses_response()));
             entries.push((

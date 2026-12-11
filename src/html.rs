@@ -67,7 +67,7 @@ pub(crate) fn decode_entities(text: &str) -> String {
     output
 }
 
-fn decode_entity(entity: &str) -> Option<char> {
+pub(crate) fn decode_entity(entity: &str) -> Option<char> {
     match entity {
         "amp" => Some('&'),
         "lt" => Some('<'),
@@ -75,6 +75,11 @@ fn decode_entity(entity: &str) -> Option<char> {
         "quot" => Some('"'),
         "apos" => Some('\''),
         "nbsp" => Some('\u{a0}'),
+        "copy" => Some('\u{a9}'),
+        "reg" => Some('\u{ae}'),
+        "hellip" => Some('\u{2026}'),
+        "mdash" => Some('\u{2014}'),
+        "ndash" => Some('\u{2013}'),
         hex if hex.starts_with("#x") || hex.starts_with("#X") => {
             char::from_u32(u32::from_str_radix(&hex[2..], 16).ok()?)
         }

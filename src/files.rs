@@ -37,9 +37,7 @@ pub(crate) fn prepare_dir(dir: &Path) -> CliResult<PathBuf> {
 }
 
 fn directory_error() -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         "cannot create or resolve the download directory",
         "Choose an existing writable directory with `--dir`.",
     )
@@ -119,9 +117,7 @@ pub(crate) fn write_atomic(
     force: bool,
 ) -> CliResult<WriteOutcome> {
     if dest.parent() != Some(dir) {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             "download destination escaped the output directory",
             "No file was written.",
         ));
@@ -144,9 +140,7 @@ pub(crate) fn write_atomic(
 }
 
 fn write_error() -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         "cannot write the downloaded attachment",
         "No partial file was kept. Check the output directory permissions.",
     )

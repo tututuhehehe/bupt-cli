@@ -33,7 +33,7 @@ const PUBLISH_TIME_KEYS: &[&str] = &[
     "startTime",
 ];
 
-pub(super) struct Session {
+pub(crate) struct Session {
     pub(super) access_token: String,
     pub(super) user_id: String,
 }
@@ -379,9 +379,7 @@ fn fetch_all_courses_for_homework(
             signature,
         } = fetch_course_page_with_size(transport, session, page, HOMEWORK_COURSE_PAGE_SIZE)?;
         if record_count > 0 && !seen_pages.insert(signature) {
-            return Err(CliError::new(
-                5,
-                "parse",
+            return Err(CliError::parse(
                 "UCloud course pagination repeated a page",
                 "",
             ));
@@ -402,9 +400,7 @@ fn fetch_all_courses_for_homework(
         }
     }
     if !finished {
-        return Err(CliError::new(
-            5,
-            "parse",
+        return Err(CliError::parse(
             "UCloud course pagination exceeded the safety limit",
             "",
         ));
@@ -434,9 +430,7 @@ pub(super) fn fetch_course_homework(
             signature,
         } = fetch_homework_page(transport, session, site_id, page)?;
         if record_count > 0 && !seen_pages.insert(signature) {
-            return Err(CliError::new(
-                5,
-                "parse",
+            return Err(CliError::parse(
                 format!("UCloud homework pagination repeated a page for site '{site_id}'"),
                 "",
             ));
@@ -449,9 +443,7 @@ pub(super) fn fetch_course_homework(
         }
     }
     if !finished {
-        return Err(CliError::new(
-            5,
-            "parse",
+        return Err(CliError::parse(
             format!("UCloud homework pagination exceeded the safety limit for site '{site_id}'"),
             "",
         ));
@@ -516,35 +508,18 @@ fn fetch_homework_page(
 }
 
 fn parse_homework_page(data: &Value, site_id: &str) -> CliResult<HomeworkPage> {
-    let object = data.as_object().ok_or_else(|| {
-        CliError::new(
-            5,
-            "parse",
-            "UCloud homework list returned malformed data",
-            "",
-        )
-    })?;
+    let object = data
+        .as_object()
+        .ok_or_else(|| CliError::parse("UCloud homework list returned malformed data", ""))?;
     let records = object
         .get("records")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            CliError::new(
-                5,
-                "parse",
-                "UCloud homework list returned malformed records",
-                "",
-            )
-        })?;
+        .ok_or_else(|| CliError::parse("UCloud homework list returned malformed records", ""))?;
 
     let mut items = Vec::with_capacity(records.len());
     for record in records {
         let record = record.as_object().ok_or_else(|| {
-            CliError::new(
-                5,
-                "parse",
-                "UCloud homework list returned malformed records",
-                "",
-            )
+            CliError::parse("UCloud homework list returned malformed records", "")
         })?;
         let status = first_present(record, &["assignmentStatus", "status"]);
         let submitted = status.is_some_and(list_status_submitted)
@@ -587,7 +562,7 @@ fn list_status_submitted(value: &Value) -> bool {
     }
 }
 
-fn parse_score(value: &Value) -> Option<f64> {
+pub(super) fn parse_score(value: &Value) -> Option<f64> {
     match value {
         Value::Bool(_) | Value::Null | Value::Array(_) | Value::Object(_) => None,
         Value::Number(number) => number.as_f64(),
@@ -596,7 +571,7 @@ fn parse_score(value: &Value) -> Option<f64> {
     }
 }
 
-fn pagination_finished(
+pub(super) fn pagination_finished(
     record_count: usize,
     requested_size: usize,
     fetched_records: usize,
@@ -612,9 +587,7 @@ fn pagination_finished(
 }
 
 fn missing_user_id() -> CliError {
-    CliError::new(
-        3,
-        "auth",
+    CliError::auth(
         "UCloud token is missing user_id",
         "Run `bupt login --force`, then retry.",
     )
@@ -645,7 +618,7 @@ pub(super) fn get_data(
     object
         .get("data")
         .cloned()
-        .ok_or_else(|| CliError::new(5, "parse", format!("{operation} response missing data"), ""))
+        .ok_or_else(|| CliError::parse(format!("{operation} response missing data"), ""))
 }
 
 pub(super) fn post_data(
@@ -659,7 +632,7 @@ pub(super) fn post_data(
     object
         .get("data")
         .cloned()
-        .ok_or_else(|| CliError::new(5, "parse", format!("{operation} response missing data"), ""))
+        .ok_or_else(|| CliError::parse(format!("{operation} response missing data"), ""))
 }
 
 /// Send one authenticated JSON request and return the top-level object after
@@ -677,12 +650,7 @@ pub(super) fn send_payload(
         Some(body) => {
             headers.push(("Content-Type".into(), "application/json".into()));
             serde_json::to_vec(body).map_err(|_| {
-                CliError::new(
-                    5,
-                    "parse",
-                    format!("{operation} request could not be serialized"),
-                    "",
-                )
+                CliError::parse(format!("{operation} request could not be serialized"), "")
             })?
         }
         None => Vec::new(),
@@ -696,53 +664,38 @@ pub(super) fn send_payload(
 
     let status = response.status;
     if status == 401 || status == 403 {
-        return Err(CliError::new(
-            3,
-            "auth",
+        return Err(CliError::auth(
             format!("{operation} was rejected as unauthorized"),
             "Run `bupt login --force`, then retry.",
         ));
     }
     if (400..600).contains(&status) {
-        return Err(CliError::new(
-            5,
-            "upstream",
+        return Err(CliError::upstream(
             format!("{operation} was explicitly refused with HTTP {status}"),
             "The command did not retry.",
         ));
     }
     if !(200..300).contains(&status) {
-        return Err(CliError::new(
-            4,
-            "network",
+        return Err(CliError::network(
             format!("{operation} failed with HTTP {status}"),
             "The command did not retry.",
         ));
     }
 
     let payload: Value = serde_json::from_slice(&response.body)
-        .map_err(|_| CliError::new(5, "parse", format!("{operation} returned invalid JSON"), ""))?;
+        .map_err(|_| CliError::parse(format!("{operation} returned invalid JSON"), ""))?;
     let object = payload.as_object().ok_or_else(|| {
-        CliError::new(
-            5,
-            "parse",
-            format!("{operation} returned a non-object response"),
-            "",
-        )
+        CliError::parse(format!("{operation} returned a non-object response"), "")
     })?;
     if !code_is_ok(object.get("code")) {
         let message = object.get("msg").and_then(Value::as_str).unwrap_or("");
         if looks_like_auth_error(message) {
-            return Err(CliError::new(
-                3,
-                "auth",
+            return Err(CliError::auth(
                 format!("{operation} failed authentication"),
                 "Run `bupt login --force`, then retry.",
             ));
         }
-        return Err(CliError::new(
-            4,
-            "network",
+        return Err(CliError::network(
             format!("{operation} failed with an upstream error"),
             "The command did not retry.",
         ));
@@ -751,31 +704,19 @@ pub(super) fn send_payload(
 }
 
 fn parse_course_page(data: &Value) -> CliResult<CoursePage> {
-    let object = data.as_object().ok_or_else(|| {
-        CliError::new(5, "parse", "UCloud course list returned malformed data", "")
-    })?;
+    let object = data
+        .as_object()
+        .ok_or_else(|| CliError::parse("UCloud course list returned malformed data", ""))?;
     let records = object
         .get("records")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            CliError::new(
-                5,
-                "parse",
-                "UCloud course list returned malformed records",
-                "",
-            )
-        })?;
+        .ok_or_else(|| CliError::parse("UCloud course list returned malformed records", ""))?;
 
     let mut courses = Vec::with_capacity(records.len());
     for record in records {
-        let record = record.as_object().ok_or_else(|| {
-            CliError::new(
-                5,
-                "parse",
-                "UCloud course list returned malformed records",
-                "",
-            )
-        })?;
+        let record = record
+            .as_object()
+            .ok_or_else(|| CliError::parse("UCloud course list returned malformed records", ""))?;
         courses.push(Course {
             // Match Python `_first_present(record, ...) or ""`: an explicit
             // zero/false is present, then becomes empty; it must not fall back
@@ -798,35 +739,18 @@ fn parse_course_page(data: &Value) -> CliResult<CoursePage> {
 }
 
 fn parse_undone(data: &Value) -> CliResult<UndoneOverview> {
-    let object = data.as_object().ok_or_else(|| {
-        CliError::new(
-            5,
-            "parse",
-            "UCloud undone homework returned malformed data",
-            "",
-        )
-    })?;
+    let object = data
+        .as_object()
+        .ok_or_else(|| CliError::parse("UCloud undone homework returned malformed data", ""))?;
     let records = object
         .get("undoneList")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            CliError::new(
-                5,
-                "parse",
-                "UCloud undone homework returned malformed records",
-                "",
-            )
-        })?;
+        .ok_or_else(|| CliError::parse("UCloud undone homework returned malformed records", ""))?;
 
     let mut items = Vec::with_capacity(records.len());
     for record in records {
         let record = record.as_object().ok_or_else(|| {
-            CliError::new(
-                5,
-                "parse",
-                "UCloud undone homework returned malformed records",
-                "",
-            )
+            CliError::parse("UCloud undone homework returned malformed records", "")
         })?;
         items.push(HomeworkItem {
             activity_id: first_truthy_string(record, &["activityId", "id"]),
@@ -864,9 +788,7 @@ pub(super) fn pagination_total(
             continue;
         }
         let invalid = || {
-            CliError::new(
-                5,
-                "parse",
+            CliError::parse(
                 format!("{operation} returned an invalid pagination total"),
                 "",
             )
@@ -963,7 +885,7 @@ pub(super) fn value_as_string(value: &Value) -> Option<String> {
     }
 }
 
-fn code_is_ok(value: Option<&Value>) -> bool {
+pub(super) fn code_is_ok(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => true,
         Some(Value::Number(number)) => number.as_i64().is_some_and(|code| code == 0 || code == 200),
@@ -972,7 +894,7 @@ fn code_is_ok(value: Option<&Value>) -> bool {
     }
 }
 
-fn looks_like_auth_error(message: &str) -> bool {
+pub(super) fn looks_like_auth_error(message: &str) -> bool {
     let text = message.to_ascii_lowercase();
     text.contains("401")
         || text.contains("403")
@@ -999,22 +921,9 @@ pub(super) fn query_url(path: &str, params: &[(&str, &str)]) -> String {
         url.push(if index == 0 { '?' } else { '&' });
         url.push_str(key);
         url.push('=');
-        url.push_str(&percent_encode(value.as_bytes()));
+        url.push_str(&crate::transport::percent_encode(value, "%20"));
     }
     url
-}
-
-fn percent_encode(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len());
-    for byte in bytes {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(*byte));
-        } else {
-            encoded.push('%');
-            encoded.push_str(&format!("{byte:02X}"));
-        }
-    }
-    encoded
 }
 
 #[cfg(test)]
@@ -1347,9 +1256,7 @@ mod tests {
         let mut transport = scripted(vec![(
             "GET",
             course_url(1),
-            Err(CliError::new(
-                4,
-                "network",
+            Err(CliError::network(
                 "synthetic transport unavailable",
                 "synthetic transport hint",
             )),

@@ -99,9 +99,7 @@ fn exchange_with_policy(
 }
 
 fn network_failure() -> CliError {
-    CliError::new(
-        4,
-        "network",
+    CliError::network(
         "campus request failed",
         "Check campus network connectivity. The request was not retried.",
     )
@@ -721,21 +719,11 @@ fn http_status(line: &[u8]) -> Option<u16> {
 }
 
 fn rejected() -> CliError {
-    CliError::new(
-        5,
-        "upstream",
-        "request is outside the scoped campus transport policy",
-        "",
-    )
+    CliError::upstream("request is outside the scoped campus transport policy", "")
 }
 
 fn malformed_response() -> CliError {
-    CliError::new(
-        5,
-        "upstream",
-        "campus service returned malformed HTTP headers",
-        "",
-    )
+    CliError::upstream("campus service returned malformed HTTP headers", "")
 }
 
 #[cfg(test)]
@@ -772,12 +760,11 @@ mod tests {
         let response = exchange(
             &mut FakeCurl,
             Duration::from_secs(1),
-            &Request {
-                method: "POST",
-                url: "https://auth.bupt.edu.cn/authserver/login".into(),
-                headers: vec![],
-                body: b"password=TEST-ONLY".to_vec(),
-            },
+            &Request::post(
+                "https://auth.bupt.edu.cn/authserver/login".into(),
+                vec![],
+                b"password=TEST-ONLY".to_vec(),
+            ),
         )
         .unwrap();
         assert_eq!(response.status, 429);
@@ -818,12 +805,11 @@ mod tests {
             recorded.last().cloned().expect("one recorded call")
         };
 
-        let portal = Request {
-            method: "GET",
-            url: "http://my.bupt.edu.cn/2026/a/page.htm".into(),
-            headers: vec![],
-            body: vec![],
-        };
+        let portal = Request::get(
+            "http://my.bupt.edu.cn/2026/a/page.htm".into(),
+            vec![],
+            vec![],
+        );
         exchange(&mut exec_ref, Duration::from_secs(5), &portal).unwrap();
         let (args, stdin) = capture(&mut exec_ref);
         assert_eq!(proto(&args), "=http", "portal reads use plain HTTP");
@@ -832,12 +818,11 @@ mod tests {
             "the config carries the same URL the policy describes"
         );
 
-        let cas = Request {
-            method: "GET",
-            url: "https://auth.bupt.edu.cn/authserver/login".into(),
-            headers: vec![],
-            body: vec![],
-        };
+        let cas = Request::get(
+            "https://auth.bupt.edu.cn/authserver/login".into(),
+            vec![],
+            vec![],
+        );
         exchange(&mut exec_ref, Duration::from_secs(5), &cas).unwrap();
         let (args, _) = capture(&mut exec_ref);
         assert_eq!(proto(&args), "=https", "CAS stays on HTTPS");
@@ -845,12 +830,11 @@ mod tests {
         // An `https` spelling of the portal URL is refused before curl: the
         // policy would contradict the URL and curl would fail as if the network
         // were down.
-        let https_portal = Request {
-            method: "GET",
-            url: "https://my.bupt.edu.cn/2026/a/page.htm".into(),
-            headers: vec![],
-            body: vec![],
-        };
+        let https_portal = Request::get(
+            "https://my.bupt.edu.cn/2026/a/page.htm".into(),
+            vec![],
+            vec![],
+        );
         let error = match exchange(&mut exec_ref, Duration::from_secs(5), &https_portal) {
             Err(error) => error,
             Ok(_) => panic!("an https portal URL must be refused before curl"),
@@ -866,15 +850,10 @@ mod tests {
     #[test]
     fn portal_download_reaches_curl_only_with_a_portal_referer() {
         const PAGE: &str = "http://my.bupt.edu.cn/xntz_content.jsp?urltype=news.NewsContentUrl&wbtreeid=2149&wbnewsid=144119";
-        let mut request = Request {
-            method: "GET",
-            url: "http://my.bupt.edu.cn/system/_content/download.jsp?urltype=news.DownloadAttachUrl&owner=1664271694&wbfileid=3251628".into(),
-            headers: vec![
+        let mut request = Request::get("http://my.bupt.edu.cn/system/_content/download.jsp?urltype=news.DownloadAttachUrl&owner=1664271694&wbfileid=3251628".into(), vec![
                 ("Cookie".into(), "JSESSIONID=TEST-ONLY".into()),
                 ("Referer".into(), PAGE.into()),
-            ],
-            body: Vec::new(),
-        };
+            ], Vec::new());
         let config = std::str::from_utf8(&curl_config(&request).expect("download config"))
             .unwrap()
             .to_owned();
@@ -898,12 +877,11 @@ mod tests {
 
     #[test]
     fn attachment_sources_receive_neither_account_headers_nor_request_bodies() {
-        let mut request = Request {
-            method: "GET",
-            url: "https://fileucloud.bupt.edu.cn/attachment.bin?signature=TEST".into(),
-            headers: vec![("User-Agent".into(), "bupt-test".into())],
-            body: Vec::new(),
-        };
+        let mut request = Request::get(
+            "https://fileucloud.bupt.edu.cn/attachment.bin?signature=TEST".into(),
+            vec![("User-Agent".into(), "bupt-test".into())],
+            Vec::new(),
+        );
         assert!(curl_config(&request).is_ok());
         assert!(curl_probe_config(&request).is_err());
         request.url =
@@ -929,12 +907,11 @@ mod tests {
     #[test]
     fn mobile_academic_data_uses_fixed_read_endpoints() {
         let base = "https://jwglweixin.bupt.edu.cn";
-        let mut request = Request {
-            method: "GET",
-            url: String::new(),
-            headers: vec![("token".into(), "TEST-ONLY".into())],
-            body: vec![],
-        };
+        let mut request = Request::get(
+            String::new(),
+            vec![("token".into(), "TEST-ONLY".into())],
+            vec![],
+        );
         for path in [
             "/bjyddx/student/curriculum",
             "/bjyddx/kaowu/get_kszc",
@@ -958,15 +935,14 @@ mod tests {
     #[test]
     fn mobile_login_is_only_available_on_one_tls_form_route() {
         let endpoint = "https://jwglweixin.bupt.edu.cn/bjyddx/login";
-        let mut request = Request {
-            method: "POST",
-            url: endpoint.into(),
-            headers: vec![(
+        let mut request = Request::post(
+            endpoint.into(),
+            vec![(
                 "Content-Type".into(),
                 "application/x-www-form-urlencoded".into(),
             )],
-            body: b"userNo=TEST-ONLY&pwd=TEST%2BONLY".to_vec(),
-        };
+            b"userNo=TEST-ONLY&pwd=TEST%2BONLY".to_vec(),
+        );
         assert!(curl_config(&request).is_ok());
         assert!(curl_probe_config(&request).is_err());
         request.headers.push(("Cookie".into(), "TEST=ONLY".into()));
@@ -987,12 +963,11 @@ mod tests {
 
     #[test]
     fn diagnostic_transport_does_not_send_passwords_or_plaintext_cookies() {
-        let mut request = Request {
-            method: "GET",
-            url: ANONYMOUS_PORTAL_PROBE.into(),
-            headers: vec![("User-Agent".into(), "bupt-test".into())],
-            body: Vec::new(),
-        };
+        let mut request = Request::get(
+            ANONYMOUS_PORTAL_PROBE.into(),
+            vec![("User-Agent".into(), "bupt-test".into())],
+            Vec::new(),
+        );
         assert!(curl_probe_config(&request).is_ok());
         assert!(
             curl_config(&request).is_ok(),
@@ -1225,12 +1200,7 @@ mod tests {
 
     #[test]
     fn electricity_transport_accepts_only_known_tls_reads() {
-        let mut request = Request {
-            method: "GET",
-            url: ELECTRICITY_LANDING.into(),
-            headers: vec![],
-            body: vec![],
-        };
+        let mut request = Request::get(ELECTRICITY_LANDING.into(), vec![], vec![]);
         assert!(curl_config(&request).is_ok());
         request.method = "POST";
         request.headers = vec![
@@ -1285,13 +1255,11 @@ mod tests {
     #[test]
     fn homework_transport_allows_only_the_expected_read_routes_and_json_shape() {
         let base = "https://apiucloud.bupt.edu.cn";
-        let mut request = Request {
-            method: "POST",
-            url: format!("{base}/ykt-site/work/student/list"),
-            headers: vec![("Content-Type".into(), "application/json".into())],
-            body: br#"{"siteId":"site-1","userId":"TEST-ONLY-USER","current":1,"size":50}"#
-                .to_vec(),
-        };
+        let mut request = Request::post(
+            format!("{base}/ykt-site/work/student/list"),
+            vec![("Content-Type".into(), "application/json".into())],
+            br#"{"siteId":"site-1","userId":"TEST-ONLY-USER","current":1,"size":50}"#.to_vec(),
+        );
         assert!(curl_config(&request).is_ok());
         let valid_body = request.body.clone();
         for invalid in [
@@ -1334,12 +1302,11 @@ mod tests {
 
     #[test]
     fn request_scope_and_curl_option_boundaries() {
-        let mut request = Request {
-            method: "POST",
-            url: "https://auth.bupt.edu.cn/authserver/login".into(),
-            headers: vec![("Cookie".into(), "test=\"a\\b\"".into())],
-            body: b"password=TEST-ONLY%22%0A%5C".to_vec(),
-        };
+        let mut request = Request::post(
+            "https://auth.bupt.edu.cn/authserver/login".into(),
+            vec![("Cookie".into(), "test=\"a\\b\"".into())],
+            b"password=TEST-ONLY%22%0A%5C".to_vec(),
+        );
         let options = String::from_utf8(curl_config(&request).unwrap()).unwrap();
         assert!(options.contains("header = \"Cookie: test=\\\"a\\\\b\\\"\"\n"));
         assert!(options.ends_with("data-raw = \"password=TEST-ONLY%22%0A%5C\"\n"));

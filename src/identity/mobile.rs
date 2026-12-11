@@ -65,9 +65,7 @@ pub(super) fn login(
 fn transport_error(error: CliError) -> CliError {
     match error.kind {
         "auth" => auth_error("Mobile JWGL login request was refused"),
-        "network" => CliError::new(
-            4,
-            "network",
+        "network" => CliError::network(
             "Mobile JWGL login network request failed",
             "Check network connectivity; no password retry was attempted.",
         ),
@@ -148,13 +146,11 @@ fn token_expiry(token: &str, now: f64) -> f64 {
 }
 
 fn auth_error(message: impl Into<String>) -> CliError {
-    CliError::new(3, "auth", message, MOBILE_PASSWORD_HINT)
+    CliError::auth(message, MOBILE_PASSWORD_HINT)
 }
 
 fn upstream_error(message: impl Into<String>) -> CliError {
-    CliError::new(
-        5,
-        "upstream",
+    CliError::upstream(
         message,
         "Mobile JWGL may be unavailable or have changed its login response; no password retry was attempted.",
     )
@@ -162,23 +158,17 @@ fn upstream_error(message: impl Into<String>) -> CliError {
 
 fn http_error(status: u16) -> CliError {
     if status == 429 {
-        CliError::new(
-            5,
-            "upstream",
+        CliError::upstream(
             "Mobile JWGL login was rate limited (HTTP 429)",
             "Wait before trying again; no password retry was attempted.",
         )
     } else if (300..400).contains(&status) {
-        CliError::new(
-            5,
-            "upstream",
+        CliError::upstream(
             format!("Mobile JWGL login returned an unexpected redirect (HTTP {status})"),
             "The redirect was not followed and the password was not replayed.",
         )
     } else {
-        CliError::new(
-            5,
-            "upstream",
+        CliError::upstream(
             format!("Mobile JWGL login failed (HTTP {status})"),
             "The service may be temporarily unavailable; no password retry was attempted.",
         )

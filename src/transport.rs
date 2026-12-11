@@ -40,19 +40,93 @@ pub(crate) struct Request {
     pub body: Vec<u8>,
 }
 
+impl Request {
+    pub(crate) fn get(url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
+        Self {
+            method: "GET",
+            url,
+            headers,
+            body,
+        }
+    }
+
+    pub(crate) fn post(url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
+        Self {
+            method: "POST",
+            url,
+            headers,
+            body,
+        }
+    }
+}
+
 pub(crate) struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
+impl Response {
+    #[cfg(test)]
+    pub(crate) fn new(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body,
+        }
+    }
+}
+
+pub(crate) fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+pub(crate) fn percent_encode(value: &str, space: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else if byte == b' ' {
+            encoded.push_str(space);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+pub(crate) fn form_body(fields: &[(&str, &str)]) -> Vec<u8> {
+    fields
+        .iter()
+        .map(|(key, value)| {
+            format!(
+                "{}={}",
+                percent_encode(key, "+"),
+                percent_encode(value, "+")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+        .into_bytes()
+}
+
 pub(crate) struct Offline;
 
 impl Transport for Offline {
     fn send(&mut self, _: Request) -> CliResult<Response> {
-        Err(CliError::new(
-            4,
-            "network",
+        Err(CliError::network(
             "HTTP transport is not connected in this migration build",
             "",
         ))
@@ -402,13 +476,11 @@ fn system_curl_program() -> PathBuf {
 }
 
 fn request_rejected() -> CliError {
-    CliError::new(5, "upstream", "public library request rejected", "")
+    CliError::upstream("public library request rejected", "")
 }
 
 fn transport_failure() -> CliError {
-    CliError::new(
-        4,
-        "network",
+    CliError::network(
         "public library request failed",
         "check network connectivity to the public library and retry",
     )
@@ -443,9 +515,7 @@ impl Transport for ReleaseCurl {
             program: system_curl_program(),
         };
         let network = || {
-            CliError::new(
-                4,
-                "network",
+            CliError::network(
                 "GitHub release request failed",
                 "Check the connection and retry `bupt update --check`.",
             )
@@ -470,19 +540,12 @@ impl Transport for ReleaseCurl {
             return Err(network());
         }
         cas_wire::parse_response(&output.stdout)
-            .map_err(|_| CliError::new(5, "upstream", "GitHub returned malformed HTTP headers", ""))
+            .map_err(|_| CliError::upstream("GitHub returned malformed HTTP headers", ""))
     }
 }
 
 fn release_metadata_arguments(request: &Request, timeout: Duration) -> CliResult<Vec<OsString>> {
-    let rejected = || {
-        CliError::new(
-            5,
-            "upstream",
-            "request is outside the release metadata policy",
-            "",
-        )
-    };
+    let rejected = || CliError::upstream("request is outside the release metadata policy", "");
     let valid_segment = |part: &str| {
         !part.is_empty()
             && !matches!(part, "." | "..")
@@ -519,14 +582,7 @@ fn release_metadata_arguments(request: &Request, timeout: Duration) -> CliResult
 }
 
 fn release_asset_config(request: &Request, timeout: Duration) -> CliResult<Vec<u8>> {
-    let error = || {
-        CliError::new(
-            5,
-            "upstream",
-            "request is outside the release asset policy",
-            "",
-        )
-    };
+    let error = || CliError::upstream("request is outside the release asset policy", "");
     let raw = request.url.as_str();
     if raw.len() > 8192
         || raw.contains(['\\', '#'])
@@ -609,9 +665,7 @@ impl Transport for CampusCurl {
         // Do not hand a private request to the PATH fallback. A trusted
         // Windows system-curl path and its execution remain to be verified.
         if !cfg!(target_os = "macos") {
-            return Err(CliError::new(
-                5,
-                "upstream",
+            return Err(CliError::upstream(
                 "authenticated HTTPS is not yet enabled on this platform",
                 "",
             ));
@@ -639,6 +693,41 @@ pub(crate) mod testing {
         pub calls: Vec<Request>,
     }
 
+    pub(crate) fn respond_headers(status: u16, headers: &[(&str, &str)], body: &str) -> Response {
+        Response {
+            status,
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    pub(crate) fn respond_string(status: u16, body: impl Into<String>) -> CliResult<Response> {
+        Ok(Response {
+            status,
+            headers: Vec::new(),
+            body: body.into().into_bytes(),
+        })
+    }
+
+    pub(crate) fn test_context(transport: &mut Scripted) -> crate::cli::Context<'_> {
+        crate::cli::Context {
+            home_dir: PathBuf::from("/bupt-test/home"),
+            config_dir: PathBuf::from("/bupt-test/config"),
+            cache_dir: PathBuf::from("/bupt-test/cache"),
+            transport,
+        }
+    }
+
+    pub(crate) fn scripted(entries: Vec<(&'static str, String, CliResult<Response>)>) -> Scripted {
+        Scripted {
+            expected: VecDeque::from(entries),
+            calls: Vec::new(),
+        }
+    }
+
     impl Transport for Scripted {
         fn send(&mut self, request: Request) -> CliResult<Response> {
             self.calls.push(request);
@@ -654,7 +743,7 @@ pub(crate) mod testing {
     }
 
     fn unexpected() -> CliError {
-        CliError::new(5, "upstream", "unexpected request in offline test", "")
+        CliError::upstream("unexpected request in offline test", "")
     }
 }
 
@@ -669,13 +758,11 @@ mod tests {
     #[test]
     fn release_assets_allow_only_the_named_platform_archives_and_trusted_https_hosts() {
         let timeout = Duration::from_secs(3);
-        let mut request = Request {
-            method: "GET",
-            url: "https://github.com/owner/project/releases/download/v1.0.0/bupt-macos-arm64.zip"
-                .into(),
-            headers: vec![("User-Agent".into(), "bupt-cli".into())],
-            body: vec![],
-        };
+        let mut request = Request::get(
+            "https://github.com/owner/project/releases/download/v1.0.0/bupt-macos-arm64.zip".into(),
+            vec![("User-Agent".into(), "bupt-cli".into())],
+            vec![],
+        );
         assert!(release_metadata_arguments(&request, timeout).is_err());
         assert!(release_asset_config(&request, timeout).is_ok());
         request.url = "https://release-assets.githubusercontent.com/example?signature=TEST".into();
@@ -700,12 +787,11 @@ mod tests {
 
     #[test]
     fn release_metadata_requests_are_read_only_and_never_follow_redirects() {
-        let mut request = Request {
-            method: "GET",
-            url: "https://github.com/owner/project/releases/latest".into(),
-            headers: vec![("User-Agent".into(), "bupt-cli".into())],
-            body: vec![],
-        };
+        let mut request = Request::get(
+            "https://github.com/owner/project/releases/latest".into(),
+            vec![("User-Agent".into(), "bupt-cli".into())],
+            vec![],
+        );
         let args = release_metadata_arguments(&request, Duration::from_secs(3)).unwrap();
         assert_eq!(args.first().unwrap(), "--disable");
         assert!(args.iter().any(|arg| arg == "--include"));

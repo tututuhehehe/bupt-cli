@@ -78,9 +78,7 @@ pub(super) fn parse_detail(assignment_id: &str, data: Value) -> CliResult<Detail
                 "",
             ));
         }
-        return Err(CliError::new(
-            5,
-            "parse",
+        return Err(CliError::parse(
             "UCloud assignment detail returned malformed data",
             "",
         ));
@@ -97,9 +95,7 @@ pub(super) fn parse_detail(assignment_id: &str, data: Value) -> CliResult<Detail
         .get("submitInfo")
         .is_some_and(|value| !value.is_null() && !value.is_object())
     {
-        return Err(CliError::new(
-            5,
-            "parse",
+        return Err(CliError::parse(
             "UCloud assignment detail returned malformed submitInfo",
             "",
         ));
@@ -109,7 +105,7 @@ pub(super) fn parse_detail(assignment_id: &str, data: Value) -> CliResult<Detail
         first_truthy_string(object, &["assignmentContent", "content"]).unwrap_or_default();
     let score = read::first_present(submit_info.unwrap_or(&Map::new()), &["score"])
         .or_else(|| read::first_present(object, &["score"]))
-        .and_then(parse_score);
+        .and_then(read::parse_score);
     let submit_content = submit_info
         .and_then(|info| info.get("submitContent"))
         .and_then(read::value_as_string);
@@ -314,9 +310,7 @@ pub(super) fn find_list_record(
     site_ids: &[String],
 ) -> CliResult<Option<ListRecord>> {
     if session.user_id.is_empty() {
-        return Err(CliError::new(
-            3,
-            "auth",
+        return Err(CliError::auth(
             "UCloud token is missing user_id",
             "Run `bupt login --force`, then retry.",
         ));
@@ -346,9 +340,7 @@ pub(super) fn find_list_record(
             )?;
             let (records, record_count, total, signature) = parse_list_page(&data)?;
             if record_count > 0 && !seen_pages.insert(signature) {
-                return Err(CliError::new(
-                    5,
-                    "parse",
+                return Err(CliError::parse(
                     format!("UCloud homework pagination repeated a page for site '{site}'"),
                     "",
                 ));
@@ -360,15 +352,13 @@ pub(super) fn find_list_record(
                 return Ok(Some(record));
             }
             fetched_records += record_count;
-            if pagination_finished(record_count, LIST_PAGE_SIZE, fetched_records, total) {
+            if read::pagination_finished(record_count, LIST_PAGE_SIZE, fetched_records, total) {
                 finished = true;
                 break;
             }
         }
         if !finished {
-            return Err(CliError::new(
-                5,
-                "parse",
+            return Err(CliError::parse(
                 format!("UCloud homework pagination exceeded the safety limit for site '{site}'"),
                 "",
             ));
@@ -378,34 +368,17 @@ pub(super) fn find_list_record(
 }
 
 fn parse_list_page(data: &Value) -> CliResult<(Vec<ListRecord>, usize, Option<u64>, String)> {
-    let object = data.as_object().ok_or_else(|| {
-        CliError::new(
-            5,
-            "parse",
-            "UCloud homework list returned malformed data",
-            "",
-        )
-    })?;
+    let object = data
+        .as_object()
+        .ok_or_else(|| CliError::parse("UCloud homework list returned malformed data", ""))?;
     let records = object
         .get("records")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            CliError::new(
-                5,
-                "parse",
-                "UCloud homework list returned malformed records",
-                "",
-            )
-        })?;
+        .ok_or_else(|| CliError::parse("UCloud homework list returned malformed records", ""))?;
     let mut parsed = Vec::with_capacity(records.len());
     for record in records {
         let record = record.as_object().ok_or_else(|| {
-            CliError::new(
-                5,
-                "parse",
-                "UCloud homework list returned malformed records",
-                "",
-            )
+            CliError::parse("UCloud homework list returned malformed records", "")
         })?;
         let submit_time = record
             .get("submitTime")
@@ -430,21 +403,6 @@ fn parse_list_page(data: &Value) -> CliResult<(Vec<ListRecord>, usize, Option<u6
     let total = read::pagination_total(object, "UCloud homework list")?;
     let signature = serde_json::to_string(records).unwrap_or_default();
     Ok((parsed, records.len(), total, signature))
-}
-
-fn pagination_finished(
-    record_count: usize,
-    requested_size: usize,
-    fetched_records: usize,
-    total: Option<u64>,
-) -> bool {
-    if record_count == 0 {
-        return true;
-    }
-    if let Some(total) = total {
-        return fetched_records as u64 >= total;
-    }
-    record_count < requested_size
 }
 
 fn attachment_entries(object: &Map<String, Value>, keys: &[&str]) -> Vec<Value> {
@@ -527,14 +485,6 @@ fn assignment_status_submitted(value: &Value) -> bool {
     }
 }
 
-fn parse_score(value: &Value) -> Option<f64> {
-    match value {
-        Value::Bool(_) | Value::Null | Value::Array(_) | Value::Object(_) => None,
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse().ok(),
-    }
-}
-
 /// Extract the filename from UCloud's encoded `response-content-disposition`.
 pub(super) fn preview_filename(url: &str) -> Option<String> {
     let query = url.split_once('?')?.1;
@@ -578,8 +528,8 @@ fn percent_decode(value: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let high = hex(bytes[index + 1]);
-            let low = hex(bytes[index + 2]);
+            let high = crate::transport::hex_value(bytes[index + 1]);
+            let low = crate::transport::hex_value(bytes[index + 2]);
             if let (Some(high), Some(low)) = (high, low) {
                 decoded.push(high * 16 + low);
                 index += 3;
@@ -590,15 +540,6 @@ fn percent_decode(value: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&decoded).into_owned()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
