@@ -367,62 +367,116 @@ pub(super) fn search_url(keyword: &str, tree_ids: &str) -> CliResult<String> {
 }
 
 fn notice_search_tree_ids(html: &str) -> Option<String> {
-    let start = html
-        .find("name='wbtreeids'")
-        .or_else(|| html.find("name=\"wbtreeids\""))?;
-    let rest = html.get(start..)?;
-    let rest = rest.get(rest.find("value=")? + "value=".len()..)?;
-    let value = if let Some(rest) = rest.strip_prefix('"') {
-        rest.split_once('"')?.0
-    } else if let Some(rest) = rest.strip_prefix('\'') {
-        rest.split_once('\'')?.0
-    } else {
-        rest.split(|c: char| c.is_whitespace() || c == '>').next()?
-    };
-    let value = value
-        .split(',')
-        .filter(|id| !id.is_empty())
-        .collect::<Vec<_>>()
-        .join(",");
-    (!value.is_empty()).then_some(value)
+    // Read the attributes of one <input> element only. Searching for the next
+    // `value=` in the raw page would cross the tag boundary when `value`
+    // precedes `name` and adopt a following input's value instead.
+    for input in elements(html, "input", |_| true) {
+        let Some(name) = attr_value(input.attrs, "name") else {
+            continue;
+        };
+        if !decode_entities(name)
+            .trim()
+            .eq_ignore_ascii_case("wbtreeids")
+        {
+            continue;
+        }
+        let value = attr_value(input.attrs, "value").unwrap_or_default();
+        let value = decode_entities(value)
+            .split(',')
+            .filter(|id| !id.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        return (!value.is_empty()).then_some(value);
+    }
+    None
+}
+
+struct SearchAnchor {
+    start: usize,
+    end: usize,
+    title: String,
+    url: Option<String>,
+}
+
+fn search_anchors(html: &str) -> Vec<SearchAnchor> {
+    let mut anchors = Vec::new();
+    for anchor in elements(html, "a", |_| true) {
+        let Some(href) = attr_value(anchor.attrs, "href") else {
+            continue;
+        };
+        let href = decode_entities(href);
+        if !href.contains("wbnewsid=") {
+            continue;
+        }
+        let url = portal_join(PORTAL_ROOT, href.trim());
+        // The visible text may be truncated; the same anchor's title
+        // attribute carries the full title when the portal provides one.
+        let title = match attr_value(anchor.attrs, "title") {
+            Some(title) if !decode_entities(title).trim().is_empty() => decode_entities(title),
+            _ => joined_text(&html[anchor.content_start..anchor.content_end]),
+        };
+        anchors.push(SearchAnchor {
+            start: anchor.start,
+            end: anchor.end,
+            title: title.trim().to_string(),
+            url,
+        });
+    }
+    anchors
 }
 
 fn parse_notice_search(html: &str, keyword: &str, count: u64) -> CliResult<Value> {
     let total = search_total(html)
         .ok_or_else(|| parse_error("notice search", "is missing the result count"))?;
+    let limit = usize::try_from(count).unwrap_or(usize::MAX);
     let mut notices = Vec::new();
-    if total > 0 {
-        for anchor in elements(html, "a", |_| true) {
-            if notices.len() >= usize::try_from(count).unwrap_or(usize::MAX) {
+    if total > 0 && limit > 0 {
+        let anchors = search_anchors(html);
+        // The portal nests each result as table > ul.newslist > tr > li > td,
+        // with the date cell outside the <li> but inside the same <tr>.
+        // Bound each row's date search by its own <tr> when it has one, and
+        // always by the next candidate anchor, so a row without a date keeps
+        // an empty time instead of borrowing the next row's. Flat pages
+        // without <tr> rows keep the next-anchor bound.
+        let rows = elements(html, "tr", |_| true);
+        for (index, anchor) in anchors.iter().enumerate() {
+            if notices.len() >= limit {
                 break;
             }
-            let Some(href) = attr_value(anchor.attrs, "href") else {
-                continue;
-            };
-            let href = decode_entities(href);
-            if !href.contains("wbnewsid=") {
+            if anchor.title.is_empty() {
                 continue;
             }
-            let title = joined_text(&html[anchor.content_start..anchor.content_end]);
-            let title = title.trim();
-            if title.is_empty() {
-                continue;
-            }
-            let Some(url) = portal_join(PORTAL_ROOT, href.trim()) else {
+            let Some(url) = &anchor.url else {
                 continue;
             };
-            let window = html.get(anchor.end..).unwrap_or("");
+            let mut date_end = anchors
+                .get(index + 1)
+                .map(|next| next.start)
+                .unwrap_or(html.len());
+            if let Some(row) = rows
+                .iter()
+                .find(|row| anchor.start >= row.start && anchor.start < row.end)
+            {
+                date_end = date_end.min(row.end);
+            }
+            let window = html.get(anchor.end..date_end).unwrap_or("");
             let time = first_date(window)
                 .map(|(_, date)| date.replace('/', "-"))
                 .unwrap_or_default();
             notices.push(json!({
-                "title": title,
+                "title": anchor.title,
                 "url": url,
                 "author": "",
                 "time": time,
                 "type": NoticeType::Notice.key(),
                 "type_name": NoticeType::Notice.type_name(),
             }));
+        }
+        if notices.is_empty() {
+            return Err(parse_error(
+                "notice search",
+                "contains no valid notice items",
+            ));
         }
     }
     Ok(json!({
@@ -978,8 +1032,21 @@ struct NoticeDetail {
 fn parse_notice_detail(html: &str, page_url: &str) -> CliResult<NoticeDetail> {
     let title = detail_title(html)?;
     let info = info_text(html);
-    let author = extract_author(&info);
-    let time = extract_time(&info);
+    // The current template carries department and time in bounded
+    // span.pmeta nodes; the older div.article-info / div.info templates are
+    // consulted only when a field is absent there.
+    let author = pmeta_author(html);
+    let author = if author.is_empty() {
+        extract_author(&info)
+    } else {
+        author
+    };
+    let time = pmeta_time(html);
+    let time = if time.is_empty() {
+        extract_time(&info)
+    } else {
+        time
+    };
     let content = elements(html, "div", content_element)
         .into_iter()
         .next()
@@ -1036,6 +1103,56 @@ fn content_element(attrs: &str) -> bool {
                 || class.contains("article-content")
                 || class == "content"
         })
+}
+
+fn pmeta_span_text(html: &str, class_token: &str) -> Option<String> {
+    for span in elements(html, "span", |attrs| {
+        has_class_token(attrs, "pmeta") && has_class_token(attrs, class_token)
+    }) {
+        let text = collapse_whitespace(&joined_text(&html[span.content_start..span.content_end]));
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn pmeta_author(html: &str) -> String {
+    let Some(text) = pmeta_span_text(html, "pdept") else {
+        return String::new();
+    };
+    let extracted = extract_author(&text);
+    if !extracted.is_empty() {
+        return extracted;
+    }
+    // No colon-style label in this bounded node: the value is the node text
+    // after an optional label, never text borrowed from elsewhere on the page.
+    let mut value = text.trim();
+    for label in ["发布部门", "部门", "作者"] {
+        if let Some(rest) = value.strip_prefix(label) {
+            value = rest
+                .trim_start_matches(|character| {
+                    matches!(character, ':' | '：' | ' ' | '\t' | '\r' | '\n')
+                })
+                .trim();
+            break;
+        }
+    }
+    value
+        .trim_matches(|character| {
+            matches!(
+                character,
+                ' ' | '\t' | '\r' | '\n' | '|' | '｜' | ',' | '，' | ';' | '；'
+            )
+        })
+        .to_string()
+}
+
+fn pmeta_time(html: &str) -> String {
+    pmeta_span_text(html, "ptime")
+        .and_then(|text| first_date(&text))
+        .map(|(_, date)| date.replace('/', "-"))
+        .unwrap_or_default()
 }
 
 fn info_text(html: &str) -> String {
@@ -1954,5 +2071,139 @@ mod tests {
                 .contains("wbnewsid=143528")
         );
         assert!(parse_notice_search("<p>公共信息</p>", "奖学金", 1).is_err());
+    }
+
+    #[test]
+    fn notice_search_bounds_dates_to_each_row_and_prefers_the_full_title() {
+        // The portal's real interleaving: the second <td> sits outside the
+        // <li>. The first row has no date at all, so its time must stay empty
+        // instead of borrowing the second row's date. Its visible title is
+        // truncated, but the title attribute carries the full text. Search
+        // rows carry no department evidence, so author stays empty.
+        let page = r#"
+            <span class="p_t">共2条</span>
+            <table><ul class="newslist list-unstyled">
+            <tr><li><td><a href="xntz_content.jsp?urltype=news.NewsContentUrl&amp;wbtreeid=1154&amp;wbnewsid=1" title="完整的奖学金通知标题">完整的奖学金通知…</a><span></span></td></li><td><span></span></td></tr>
+            <tr><li><td><a href="xntz_content.jsp?urltype=news.NewsContentUrl&amp;wbtreeid=1154&amp;wbnewsid=2">第二条通知</a><span></span></td></li><td><span>2026-11-20</span></td></tr>
+            </ul></table>
+        "#;
+        let parsed = parse_notice_search(page, "奖学金", 10).unwrap();
+        assert_eq!(parsed["total"], 2);
+        assert_eq!(parsed["count"], 2);
+        let rows = parsed["notices"].as_array().expect("notices array");
+        assert_eq!(rows[0]["title"], "完整的奖学金通知标题");
+        assert_eq!(rows[0]["time"], "");
+        assert_eq!(rows[0]["author"], "");
+        assert!(
+            rows[0]["url"].as_str().unwrap().contains("wbnewsid=1"),
+            "row 0 url={}",
+            rows[0]["url"]
+        );
+        assert_eq!(rows[1]["title"], "第二条通知");
+        assert_eq!(rows[1]["time"], "2026-11-20");
+        assert_eq!(rows[1]["author"], "");
+    }
+
+    #[test]
+    fn notice_search_distinguishes_zero_results_from_an_unparseable_positive_total() {
+        let zero = parse_notice_search(
+            "<span class=\"p_t\">共0条</span><p>没有结果</p>",
+            "奖学金",
+            10,
+        )
+        .unwrap();
+        assert_eq!(zero["total"], 0);
+        assert_eq!(zero["count"], 0);
+        assert_eq!(zero["notices"], json!([]));
+
+        // A positive portal total with no parseable entry is a changed page,
+        // not a genuine empty result.
+        let error = parse_notice_search(
+            "<span class=\"p_t\">共12条</span><p>结果区没有可用链接</p>",
+            "奖学金",
+            10,
+        )
+        .unwrap_err();
+        assert_eq!((error.code, error.kind), (5, "parse"));
+
+        let error = parse_notice_search(
+            "<span class=\"p_t\">共3条</span><a href=\"other.jsp\">没有标识的链接</a>",
+            "奖学金",
+            10,
+        )
+        .unwrap_err();
+        assert_eq!((error.code, error.kind), (5, "parse"));
+    }
+
+    #[test]
+    fn notice_search_tree_ids_stay_inside_the_same_input() {
+        // `value` before `name` in the same tag: the next input's value (44)
+        // is interference and must never be read as the scope.
+        let html = r#"<input value="1155,1158" name="wbtreeids"><input name="other" value="44">"#;
+        assert_eq!(notice_search_tree_ids(html).unwrap(), "1155,1158");
+        let html = r#"<input value='1155,1158,' name='wbtreeids'><input value='44'>"#;
+        assert_eq!(notice_search_tree_ids(html).unwrap(), "1155,1158");
+    }
+
+    #[test]
+    fn notice_search_accepts_eighty_four_byte_characters_without_widening_the_query() {
+        let keyword: String = "🚀".repeat(80);
+        assert_eq!(keyword.chars().count(), 80);
+        assert_eq!(validate_keyword(&keyword).unwrap(), keyword);
+        let url = search_url(&keyword, "1155,1158").unwrap();
+        let parsed = Url::parse(&url).unwrap();
+        let token = parsed
+            .query_pairs()
+            .find(|(key, _)| key == "INTEXT2")
+            .map(|(_, value)| value.into_owned())
+            .expect("INTEXT2 present");
+        // 80 four-byte characters are 320 UTF-8 bytes -> 428 base64 chars.
+        assert_eq!(token.len(), 428);
+        // Widening the fixed notice tree is still rejected by the scope layer.
+        let widened = url.replace("wbtreeid=1154", "wbtreeid=1221");
+        assert!(crate::transport::portal_scope::canonical_request(&widened).is_none());
+
+        // Locally illegal keywords are refused before any request is built.
+        for illegal in ["🚀".repeat(81), "奖\n学金".to_string()] {
+            let error = validate_keyword(&illegal).unwrap_err();
+            assert_eq!((error.code, error.kind), (2, "usage"), "{illegal:?}");
+        }
+    }
+
+    #[test]
+    fn notice_detail_reads_pmeta_metadata_and_attachments_outside_the_content() {
+        let mut transport = Scripted::default();
+        transport.expected.push_back((
+            "GET",
+            DETAIL_URL.into(),
+            response(200, fixture("portal_notice_detail_pmeta.html")),
+        ));
+
+        let data = fetch_notice_detail(&mut transport, DETAIL_URL, 0).unwrap();
+        let notice = &data["notice"];
+
+        assert_eq!(notice["title"], "示例完整标题");
+        assert_eq!(notice["author"], "示例发布部门");
+        assert_eq!(notice["time"], "2026-01-01");
+        let content = notice["content_text"].as_str().expect("content_text");
+        assert!(content.contains("示例正文段落。"), "content={content}");
+        assert!(content.contains("示例戊"), "content={content}");
+        // Both attachments live in li.hide outside the content element; the
+        // whole-page attachment scan must still list them.
+        assert_eq!(
+            notice["attachments"],
+            json!([
+                {
+                    "title": "示例附件一.pdf",
+                    "url": "http://my.bupt.edu.cn/system/_content/download.jsp?urltype=news.DownloadAttachUrl&owner=1664271694&wbfileid=3251628",
+                },
+                {
+                    "title": "示例附件二.pdf",
+                    "url": "http://my.bupt.edu.cn/system/_content/download.jsp?urltype=news.DownloadAttachUrl&owner=1664271694&wbfileid=3251629",
+                },
+            ])
+        );
+        assert_eq!(notice["images"], json!([]));
+        assert_eq!(transport.calls.len(), 1);
     }
 }
