@@ -688,6 +688,41 @@ fn notices_search_rejects_a_blank_keyword_before_auth() {
 }
 
 #[test]
+fn notices_search_rejects_a_locally_invalid_keyword_before_auth() {
+    let sandbox = Sandbox::new();
+    // 81 four-byte characters exceed the 80-character local convention, and
+    // a control character is never a keyword: both fail as usage 2 before
+    // any credentials or session are touched. The 80-character form is
+    // locally valid, so without credentials it reaches the auth layer (3)
+    // instead of being rejected as usage.
+    let too_long = "🚀".repeat(81);
+    for keyword in [too_long.as_str(), "奖\n学金"] {
+        let payload = assert_error_with_context(
+            sandbox.run(&["notices", "search", keyword]),
+            2,
+            "usage",
+            &format!("locally invalid notice keyword {keyword:?}"),
+        );
+        assert!(
+            error_hint(&payload).contains("notices search"),
+            "invalid keyword hint should show the search command; stderr={payload}"
+        );
+    }
+    let eighty = "🚀".repeat(80);
+    let payload = assert_error_with_context(
+        sandbox.run(&["notices", "search", &eighty]),
+        3,
+        "auth",
+        "eighty four-byte characters pass local keyword validation",
+    );
+    assert!(
+        error_hint(&payload).contains("login"),
+        "valid keyword without credentials should reach auth; stderr={payload}"
+    );
+    assert_no_session_file(&sandbox);
+}
+
+#[test]
 fn notices_show_rejects_external_and_credential_bearing_urls_before_auth() {
     let sandbox = Sandbox::new();
     for url in [

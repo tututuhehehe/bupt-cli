@@ -711,6 +711,65 @@ mod tests {
     }
 
     #[test]
+    fn math_expression_in_html_body_matches_expected_text() {
+        let mut transport = scripted(vec![
+            ("GET", detail_url(), detail_response()),
+            (
+                "GET",
+                submit_view_url(),
+                submit_view_response(json!(ASSIGNMENT), json!([]), "<p>1 < 2 && 3 > 0</p>"),
+            ),
+            ("GET", courses_url(), courses_response()),
+            (
+                "POST",
+                list_url(),
+                list_response(json!(0), json!("2026-11-18 11:00")),
+            ),
+        ]);
+        let outcome =
+            verify(&mut transport, &[], Some("1 < 2 && 3 > 0")).expect("visible submission");
+
+        assert_eq!(outcome.code, 0);
+        assert_eq!(outcome.data["verified"], true);
+        let check = &outcome.data["verification"]["checks"]["submit_view"];
+        assert_eq!(check["status"], "passed");
+        assert_eq!(check["expected_text"], "1 < 2 && 3 > 0");
+        assert_eq!(check["observed_text"], "1 < 2 && 3 > 0");
+        assert_no_writes(&transport);
+    }
+
+    #[test]
+    fn different_math_expression_fails_verification() {
+        let mut entries = vec![("GET", detail_url(), detail_response())];
+        for _ in 0..2 {
+            entries.push((
+                "GET",
+                submit_view_url(),
+                submit_view_response(json!(ASSIGNMENT), json!([]), "<p>1 < 2 && 3 > 1</p>"),
+            ));
+            entries.push(("GET", courses_url(), courses_response()));
+            entries.push((
+                "POST",
+                list_url(),
+                list_response(json!(0), json!("2026-11-18 11:00")),
+            ));
+        }
+        let mut transport = scripted(entries);
+        let outcome =
+            verify(&mut transport, &[], Some("1 < 2 && 3 > 0")).expect("verification result");
+
+        assert_eq!(outcome.code, 6);
+        assert_eq!(outcome.data["verified"], false);
+        let verification = &outcome.data["verification"];
+        assert_eq!(verification["status"], "failed");
+        assert_eq!(verification["failed_checks"], json!(["submit_view"]));
+        let check = &verification["checks"]["submit_view"];
+        assert_eq!(check["expected_text"], "1 < 2 && 3 > 0");
+        assert_eq!(check["observed_text"], "1 < 2 && 3 > 1");
+        assert_no_writes(&transport);
+    }
+
+    #[test]
     fn upstream_failure_text_is_redacted_and_bounded() {
         let long_message = format!("synthetic down {TOKEN} {}", "x".repeat(300));
         let mut entries = vec![("GET", detail_url(), detail_response())];

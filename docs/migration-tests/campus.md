@@ -155,6 +155,11 @@ Rust 合同：`docs/rust-migration.md`。本文件记录测试、实现边界与
 | `card_keeps_missing_and_malformed_values_null` | 空串/null/非数字 → `null`；数字与数字字符串均可解析；`mail` 小数截断 |
 | `card_rejects_non_json_payloads_as_parse_errors` | 非 JSON、数组、字符串 → parse 5，消息不回显字段 |
 | `card_login_page_is_an_auth_error` | 200 登录页 → auth 3 |
+| `notice_search_bounds_dates_to_each_row_and_prefers_the_full_title` | 合成交错结构 `table > ul.newslist > tr > li > td > a` 两行：首行无日期 → `time=""` 不借次行日期，次行日期保留；同条 `title` 属性完整标题优先于缩略可见文字；搜索行无部门证据 → `author=""` |
+| `notice_search_distinguishes_zero_results_from_an_unparseable_positive_total` | `共0条` → 成功空列表；总数为正但无有效条目（无链接或链接无 `wbnewsid`）→ parse 5，不报假空 |
+| `notice_search_tree_ids_stay_inside_the_same_input` | 隐藏字段同一 `<input>` 内按属性读取：`value` 在 `name` 之前时不跨标签，下一个 input 的干扰值不被采用 |
+| `notice_search_accepts_eighty_four_byte_characters_without_widening_the_query` | 80 个四字节字符（320 UTF-8 字节 → 428 字符 base64 token）通过搜索 scope；改宽 `wbtreeid` 仍被拒；81 字符与控制字符在本地以 usage 2 拒绝 |
+| `notice_detail_reads_pmeta_metadata_and_attachments_outside_the_content` | 新模板 `span.pmeta.pdept` / `span.pmeta.ptime`（含嵌套图标）→ 部门/时间；正文外 `li.hide` 的两个附件仍由全页扫描列出；旧 `article-info`/`info` 模板由既有详情测试覆盖 |
 
 ### 命令编排与会话驱动测试
 
@@ -181,6 +186,7 @@ Rust 合同：`docs/rust-migration.md`。本文件记录测试、实现边界与
 
 - `notices`：每个类型一次 `GET http://my.bupt.edu.cn/list.jsp?totalpage=30&PAGENUM=0&urltype=tree.TreeTempUrl&wbtreeid=<id>`（`notice` 1154、`news` 1221、`rules` 1536、`ways` 1524）；输出 `{count, types, notices[{title,url,author,time,type,type_name}]}`。`types` 为命令行显式类型，默认时是 `null`。`count=0` 在 `ensure` 后不发起列表请求。
 - `notices show`：`GET <校验后的 URL>`，输出 `{notice:{title,url,author,time,content_text,content_truncated,attachments[{title,url}],images[]}}`；不输出 `content_html` 与 `blocks`。
+- `notices search`：先读通知列表页同一 `<input>` 的 `wbtreeids`，再按门户站内表单只读第一页并回报门户总数；每条日期限于本条 `<tr>`（无 `<tr>` 的旧扁平页限于下一候选锚点之前），完整标题优先同条 `title` 属性；搜索结果无部门证据时 `author` 保持空，不抓详情补字段。`共0条` 是成功空结果，总数为正却无有效条目是 parse 5。仍不实现搜索翻页、全文检索或发布部门筛选（门户是否提供这些能力仍未知）。
 - `card`：`GET http://my.bupt.edu.cn/system/resource/app/cuser/getwxtsA.jsp`，输出 `{student_id,main_wallet,subsidy,unread_mail}`；无法解析的数值保持 `null`（与 Python 一致，见「旧版歧义」）。
 - `notices show` 的 URL 只接受 `http`/`https`、主机恰为 `my.bupt.edu.cn`、无显式非默认端口、无 userinfo 的绝对 URL；校验发生在 profile 检查和该模块任何请求之前，实际请求使用规范化后的解析结果。有效 URL 但无凭据时仍返回 auth 3（`notices_show_requires_credentials_without_creating_session`）；空白/外部 URL 即使凭据损坏也先报 usage 2。
 
@@ -302,3 +308,12 @@ cargo test --locked --offline
 - `cargo test --locked --offline`：341 passed，0 failed；lib 210 + academics 30 + campus 34 + homework 16 + identity 28 + lifecycle 23。
 - 未新增 Cargo 依赖、公开 CLI 参数、环境变量回放或会话文件；未读取真实 profile/session，未访问校园网或 GitHub，未提交真实 cookie/密码。
 - 上述未接通场景没有对应的红测，也没有用 `#[ignore]`/`#[should_panic]` 隐藏。
+
+### 2026-12-13 通知检索与详情可靠性（student-workflows task-1）
+
+基线 `09cf9eb`，仅用合成输入与离线传输，未访问真实校园网或真实状态，未新增公开参数、开关或依赖，不抓逐条详情填充列表字段。
+
+- 红测先行：新增 5 个 lib 用例在修复前因标题缩略/日期跨行、总数正假空、隐藏字段跨 input、428 字符 token 被拒、`pmeta` 部门时间为空而失败（`cargo test --locked --offline --lib notice`：23 passed / 5 failed），修复后同命令 28 passed。
+- 进程合同新增 `notices_search_rejects_a_locally_invalid_keyword_before_auth`：81 个四字节字符与含控制字符的关键词在无凭据沙箱中先报 usage 2（hint 指向 `notices search`、无会话文件）；80 个四字节字符通过本地校验后到达 auth 3，只证明本地规则一致，不证明门户接受上限。
+- 已知未知保持未知：搜索行分段内未见发布部门标记，无类名 span 的语义未证实，故搜索 `author` 保持空；详情页的部门/时间只取有界的 `span.pmeta` 节点，旧模板字段缺失时才回退旧 `div` 解析。搜索翻页（`a218493t` 等参数语义）、全文与按部门筛选均未确认，本轮未实现。
+- 验证：`cargo fmt --check` 通过；`cargo test --locked --offline --lib` 364 passed；`cargo test --locked --offline --test contract_campus` 40 passed；`cargo test --locked --offline` 505 passed（8 suites）；`cargo clippy --locked --offline --all-targets` 0 errors、28 条既有告警，本线文件无新增告警。默认 `--count 10` 与 `--count 0` 零请求语义由既有 CLI/库测试保持不变。

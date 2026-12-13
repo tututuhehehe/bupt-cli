@@ -75,6 +75,11 @@ fn decode_entity(entity: &str) -> Option<char> {
         "quot" => Some('"'),
         "apos" => Some('\''),
         "nbsp" => Some('\u{a0}'),
+        "copy" => Some('\u{a9}'),
+        "reg" => Some('\u{ae}'),
+        "hellip" => Some('\u{2026}'),
+        "mdash" => Some('\u{2014}'),
+        "ndash" => Some('\u{2013}'),
         hex if hex.starts_with("#x") || hex.starts_with("#X") => {
             char::from_u32(u32::from_str_radix(&hex[2..], 16).ok()?)
         }
@@ -439,6 +444,27 @@ mod tests {
         assert_eq!(decode_entities("A &amp; B&nbsp;C"), "A & B\u{a0}C");
         assert_eq!(decode_entities("&#20320;&#x597D;"), "你好");
         assert_eq!(decode_entities("AT&T &unknown; &#;"), "AT&T &unknown; &#;");
+    }
+
+    #[test]
+    fn entities_decode_the_full_named_set_homework_already_supported() {
+        assert_eq!(decode_entities("A&mdash;B"), "A—B");
+        assert_eq!(
+            decode_entities("&amp;&lt;&gt;&quot;&apos;&nbsp;&copy;&reg;&hellip;&mdash;&ndash;"),
+            "&<>\"'\u{a0}©®…—–"
+        );
+        assert_eq!(decode_entities("&#65;&#x42;&#X43;"), "ABC");
+        assert_eq!(
+            decode_entities("&unknown; &#; &#xG; AT&T"),
+            "&unknown; &#; &#xG; AT&T"
+        );
+    }
+
+    #[test]
+    fn strip_tags_keeps_bare_less_than_and_respects_quoted_greater_than() {
+        assert_eq!(strip_tags("1 < 2 && 3 > 0"), "1 < 2 && 3 > 0");
+        assert_eq!(strip_tags(r#"<a title="x>y">ok</a>"#).trim(), "ok");
+        assert_eq!(strip_tags(r"<a title='x>y'>ok</a>").trim(), "ok");
     }
 
     #[test]

@@ -264,7 +264,10 @@ fn valid_ticket(value: &str) -> bool {
 }
 
 fn valid_search_token(value: &str) -> bool {
-    (4..=344).contains(&value.len())
+    // The keyword convention is at most 80 characters; the longest encoding
+    // is 80 four-byte characters (320 UTF-8 bytes), i.e. 428 base64 chars.
+    // This widens only the token length, not the host, path, or other fields.
+    (4..=428).contains(&value.len())
         && value.len().is_multiple_of(4)
         && value
             .bytes()
@@ -370,5 +373,9 @@ mod tests {
         );
         let widened = url.as_str().replace("wbtreeid=1154", "wbtreeid=1221");
         assert!(canonical_request(&widened).is_none());
+        // 428 chars is the longest token an 80-character keyword can produce;
+        // anything longer exceeds that local convention.
+        assert!(valid_search_token(&"A".repeat(428)));
+        assert!(!valid_search_token(&"A".repeat(432)));
     }
 }

@@ -265,6 +265,8 @@ fn run(
             });
             crate::transport::CampusCurl::for_diagnose(timeout)
         });
+        let mut classrooms_curl =
+            crate::transport::classrooms_scope::ClassroomsTransport::new(timeout);
         let mut release_curl = crate::transport::ReleaseCurl::new(
             timeout,
             name == "update" && !arguments.get_flag("check"),
@@ -275,6 +277,11 @@ fn run(
             Some(transport) if uses_public_library(name) => transport,
             Some(_) => offline,
             None if uses_public_library(name) => &mut library_curl,
+            // Classrooms has its own two-source composite: the anonymous
+            // public reader for graduate/anonymous callers and the campus
+            // transport for the undergraduate mobile request only. An
+            // injected transport (above) still takes precedence.
+            None if name == "classrooms" => &mut classrooms_curl,
             None if uses_campus_transport(name, arguments) => &mut campus_curl,
             None if name == "diagnose" => diagnose_curl.as_mut().expect("diagnose has a transport"),
             None if name == "update" => &mut release_curl,

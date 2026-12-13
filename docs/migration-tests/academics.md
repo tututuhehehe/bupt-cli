@@ -53,7 +53,9 @@ Python 基准：`d7c35ef`。合同：`docs/rust-migration.md`。本清单只覆�
 | `undergraduate_mobile_commands_require_a_bound_session_before_network` | 本科查询的身份边界 | 无绑定会话时，`exams`、`scores`、`classrooms` 和 `schedule update` 不创建会话、不发起查询 |
 | `out_of_range_week_points_at_explicit_update_and_keeps_the_snapshot` | `commands.cmd_schedule` 中 `--week` 不存在的分支 | 合法整数但不在快照范围：退出 2，hint 指向 `schedule update`，缓存不变 |
 | `invalid_weekday_entries_are_ignored_not_wrapped_or_fabricated` | `test_timetable.py::test_occurrences_ignores_out_of_range_weekdays` | 手改缓存中的 `-1`/`7`/`99` 不崩溃、不绕到周日、不伪造课程；返回 count 0 |
-| `graduate_accounts_are_refused_by_undergraduate_jwgl_commands` | `test_cli_errors.py::test_undergraduate_jwgl_commands_refuse_graduate_accounts` | `scores`/`classrooms` 对研究生身份在联网前退出 2，说明走本科教务；不生成 session/cache |
+| `graduate_scores_still_refused_by_undergraduate_jwgl_commands` | `test_cli_errors.py::test_undergraduate_jwgl_commands_refuse_graduate_accounts`（`classrooms` 已改分流，仅保留 `scores`） | `scores` 对研究生身份在联网前退出 2，说明走本科教务；不生成 session/cache |
+| `classrooms_help_discloses_public_source_without_contacting_it` | 空教室专门设计：帮助须披露第三方 | 损坏凭据下 `help classrooms` 仍为纯文本且提及 where-to-study，不联网 |
+| `classrooms_rejects_corrupt_or_incomplete_credentials_as_auth` | 空教室专门设计：损坏配置不得当匿名 | 凭据文件损坏/空对象/缺密码/缺学号时 `classrooms` 退出 auth 3、不生成 cache/session；确认缺文件的公开成功路径只在进程内注入测试覆盖，进程测试不直连第三方 |
 | `role_guards_only_refuse_graduate_accounts_not_unknown_passwords` | `test_cli_errors.py::test_undergraduate_role_is_not_blocked` | 缺密码时 `exams`（研究生）/`scores`（本科生）都停在 auth，而不是被本科教务守卫误拒；不写 session/cache |
 | `unsupported_role_is_rejected_before_backend_selection` | 合同“登记显式选择的本科/研究生身份” | 未知 role 不被猜测为本科/研究生，命令在选后端前退出 2；不触碰缓存/session |
 
@@ -130,17 +132,36 @@ Python 基准：`d7c35ef`。合同：`docs/rust-migration.md`。本清单只覆�
 | `empty_or_expired_response_retries_once_via_the_auth_seam` | 空响应触发一次 `invalidate` 后重试；第二次用新 token；不再循环 |
 | `permission_denial_is_not_retried` | `未授权访问` 是永久权限边界，退出 5，不刷新 token |
 | `token_debug_redacts_the_value` | `MobileJwglToken` 的 `Debug` 不出现 token 值 |
+| `classrooms_identity_routes_only_on_a_confirmed_missing_file` | 无凭据文件（含目录不存在）才为匿名；完整本科/研究生登记按角色分流（identity 侧注入） |
+| `classrooms_identity_rejects_broken_files_as_auth_and_unknown_roles_as_usage` | 空对象、缺密码、缺学号、空白学号、损坏 JSON、非对象、凭据路径为目录 → auth 3；角色缺失/未知 → usage 2 |
+| `classrooms_identity_rejects_a_symlink_as_auth` | 凭据 symlink 不是缺失、也不是有效登记 → auth 3 |
+| `classrooms_identity_never_treats_a_dangling_config_link_as_missing` | 配置目录自身或其祖先为悬空软链时不误判匿名（auth 3）；指向既有空目录的软链仍为确认缺失 |
+| `classrooms_without_a_token_logs_in_once_through_the_composite_then_gets` | 无/过期 token：经组合传输向 CampusCurl 侧恰发一次固定移动登录 POST 再发教室 GET，token 落盘，公开侧零调用 |
+| `classrooms_with_a_fresh_token_skips_the_login_through_the_composite` | 已有未过期 token：跳过登录、只发 GET，session 字节不变 |
+| `classrooms_login_failure_never_falls_back_to_the_public_source` | 登录被拒（401→auth 3）只尝试一次、无 GET、session 不变、绝不转第三方 |
+| `design_sample_yields_count_14_with_rooms_in_periods_1_and_3` | 设计合成夹具：`count=14`、第 1/3 节含「示例楼-101」(36)、其余为空、`raw=""`、`source/updated_at/estimated` 正确 |
+| `fetch_sends_one_anonymous_get_without_campus_material` / `public_classrooms_command_uses_one_anonymous_request_and_no_mobile_auth` | 恰一次 GET 到固定公开地址，头与体为空，不调用移动教务鉴权 |
+| `wrong_matrix_shape_or_states_reject_the_whole_query` / `sparse_or_huge_room_ids_reject_without_keying_off_the_maximum` | 错列、13 行、状态 2/-1/布尔/字符串/浮点、键不连续、巨大稀疏 ID 整次 upstream 5 |
+| `all_occupied_is_a_valid_empty_day_but_no_rooms_is_missing_data` | 矩阵完整全占用为合法空结果；空楼无房间、缺校区/缺楼宇为 upstream 5 |
+| `capacity_zero_null_or_missing_is_unknown_other_values_are_errors` | `size` 0/null/缺失 → `capacity=null`；负数/字符串/小数、空楼名房名、非法 `can_trust` → upstream 5 |
+| `room_id_is_the_matrix_column_not_iteration_order` / `buildings_and_two_digit_room_ids_sort_numerically` | 房间 ID 即列号；楼与房间按数字升序（2 在 10 前、楼 4 在楼 10 前） |
+| `estimated_marks_fallback_and_any_untrusted_room_in_the_selected_campus` | 选中校区回退、任一房间 `can_trust=false`/缺失 → `estimated=true`；他校区回退不影响；空对象允许；字段非对象/选中值非布尔 → upstream 5 |
+| `beijing_today_is_decided_in_utc_plus_8_across_midnight_and_utc_dates` | 北京时间午夜前后、跨 UTC 日期但同北京时间日、次日过期分别正确判定 |
+| `update_time_must_be_a_parseable_rfc3339_string_and_is_preserved` | `update_at` 缺失/不可解析/非字符串 → upstream 5；偏移写法原样保留 |
+| `fetch_http_and_business_errors_are_upstream_without_echoing_the_body` / `fetch_propagates_a_transport_failure_as_a_network_error` | HTTP 非 200、`code` 非数字 0、坏 JSON → upstream 5 且不回显响应体；传输失败 → network 4 且不重试 |
+| `undergraduate_classrooms_failure_never_falls_back_to_the_public_source` | 本科传输失败只发一次校方请求，绝不访问第三方 |
+| `public_reader_*` / `composite_*`（transport 侧） | 公开读取器恰一次有界匿名 GET（禁重定向/重试/配置/头）、假执行器核对参数；组合传输只放行公开精确形状、原移动登录 POST 与两个教室 GET（进 CampusCurl 既有严格校验），其余主机/方法拒绝且不触达任一侧；伪造头/体/查询的公开请求不带校园头重试 |
 
 ## 实施状态（研究生与本科刷新边界）
 
 - `NativeTimetableSource` 已把 `schedule` / `schedule calendar` / `schedule export` / `schedule update` 的刷新边界接到 `HttpsPageSource`。研究生路径不再启动浏览器：按实测验证的 HTTPS 链路（CAS 首枚 HTTPS service 票据 → 教务回调 → 站点用旧 HTTP service 宣告的第二轮 CAS → 带票据回调 → `Default.aspx`、`DefaultN.aspx` 两个落地页 → 菜单），全部实际请求均为 HTTPS，不执行站点脚本、不提交密码。跳转与页面 URL 由 `transport::graduate_scope` 逐个校验：仅允许两个已知校内 host、单张票据回调、安全页面名（含一层子目录）与受限查询。
 - `HttpsPageSource` 通过 `load_cas_cookies_for_auth` 取得 Cookie；identity 侧与 `load_owned_cas_session` 共用 `load_bound_session`（config/cache 路径 helper），校验账号、role、revision、私有目录/普通文件，并用 `cookie_store` 的已维护 jar 校验 domain/path。返回窄的 `CasCookie` 元数据：只面向 HTTPS `auth.bupt.edu.cn`，`Debug` 对值打码；`.bupt.edu.cn` 后缀收窄到 auth host。会话缺失/过期/归属或 revision 不符/权限过宽都在联网前 auth 失败（退出 3）。原 Chrome/CDP 路径已在直连 HTTPS 全部实测通过后删除。
 - 本科路径已接入 `MobileTimetableSource`：通过注入传输读取 `get_curriculum`，只从 `SjdDay.mxrq` 生成日历，课程字段按 Python `fetch_undergraduate` 映射（周次/星期/时钟/教师/房间；`period_start/end=null`，`campus=""`）；完整学期校验与研究生共用，因此只返回当前周的响应会保留旧快照。
-- `exams` 的研究生路径已接通；本科 `exams` 现在走 mobile JWGL 三个读取接口，保留 `weeks`/`exams`/`course_arrangements`/`note` 的 Python 形状。`scores` 走 `termGPA` 的学期分组/过滤；`classrooms` 走 `todayClassrooms`，`--campus` 仍只允许 `01`/`04`。
+- `exams` 的研究生路径已接通；本科 `exams` 现在走 mobile JWGL 三个读取接口，保留 `weeks`/`exams`/`course_arrangements`/`note` 的 Python 形状。`scores` 走 `termGPA` 的学期分组/过滤；`classrooms` 按身份分流：有效本科（且绑定会话）走 `todayClassrooms` 并新增 `source=mobile_jwgl`、`updated_at=null`、`estimated=false`，失败不回退；有效研究生或确认无凭据文件走 where-to-study.cn 公开源（`source=where_to_study`，固定 14 节），文件存在但损坏/缺学号密码为 auth 3，角色缺失/未知为 usage 2。`--campus` 仍只允许 `01`/`04`。
 - `mobile_auth` 已接入 `identity::require_mobile_jwgl_token`，本科查询和强制刷新均使用归属校验后的 token；academics 不重复解析 `session.json`。查询拒绝 token 时报告 auth，不盲目重试或再次发送密码。
 - 本地优先读取路径（`schedule` / `schedule calendar` / `schedule export` 命中新鲜快照）不联网、不读会话；实现侧注入用例对刷新来源的调用次数有明确断言。
 - 缓存与 `.ics` 共用原子写入助手：在目标同目录用 `NamedTempFile` 创建不可预测临时文件，写满、flush、`sync_all` 后才 `persist`；目标若是 symlink、非普通文件或与临时文件同一 inode 会拒绝。`tempfile` 是正式依赖，本轮未增加 crate，`Cargo.lock` 无变化。
-- 本清单进程用例 32 个；academics 实现侧用例 50 个（17 个当前学期/刷新/写入 + 8 个研究生解析 + 6 个浏览器边界 + 14 个 mobile 客户端/映射 + 5 个本科命令注入），另有 identity session 的 4 个 Cookie 导出用例。`cargo fmt --check`、`cargo test --locked --offline --lib`、`cargo test --locked --offline --test contract_academics` 是交付检查项。
+- 本清单进程用例 34 个；academics 实现侧用例随空教室分流新增（公开源解析/取数、身份路由、组合传输均在 `cargo test --lib` 中以注入传输覆盖，进程测试不直连第三方），另有 identity session 的 Cookie 导出用例。`cargo fmt --check`、`cargo test --locked --offline --lib`、`cargo test --locked --offline --test contract_academics` 是交付检查项。
 - 当前学期策略：只看运行当天是否在快照日期闭区间内，不看 `--date`、不看 TTL、不按抓取时间淘汰；学期内不会因快照“旧”而自动刷新。跨学期时按上述边界自动刷新一次。
 
 ## 尚未完成 / 交接

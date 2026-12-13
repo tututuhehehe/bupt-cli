@@ -33,7 +33,7 @@ pub(crate) fn commands() -> Vec<Command> {
                     .long("new")
                     .value_name("DAYS")
                     .value_parser(clap::value_parser!(u64))
-                    .help("Only assignments published within DAYS days"),
+                    .help("Only assignments published within DAYS days (by publish time, not deadline)"),
             )
             .arg(
                 Arg::new("limit")

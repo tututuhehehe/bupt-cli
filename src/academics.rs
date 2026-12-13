@@ -3,7 +3,7 @@ use crate::identity::{self, LocalProfile, Role};
 use crate::transport::Transport;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use tempfile::NamedTempFile;
 
 mod graduate;
 pub(crate) mod mobile_jwgl;
+mod public_classrooms;
 
 use graduate::GradPageSource as _;
 
@@ -30,6 +31,10 @@ pub(crate) fn commands() -> Vec<Command> {
     vec![
         Command::new("schedule")
             .about("Read the campus timetable from the local snapshot")
+            .long_about(
+                "Without a selector: the current teaching week (containing today).\n\
+                 `week` in the output is that teaching week. Use only one selector.",
+            )
             .arg(
                 Arg::new("today")
                     .long("today")
@@ -80,7 +85,8 @@ pub(crate) fn commands() -> Vec<Command> {
                             .help("Do not reveal the file in the file manager"),
                     ),
             ),
-        Command::new("exams").about("Show exam information for the account's role"),
+        Command::new("exams")
+            .about("Show enrolled-course exams for the account's role (not admission exams)"),
         Command::new("scores")
             .about("Show undergraduate scores")
             .arg(
@@ -90,7 +96,10 @@ pub(crate) fn commands() -> Vec<Command> {
                     .help("Filter by semester"),
             ),
         Command::new("classrooms")
-            .about("Show undergraduate classroom availability")
+            .about("Show today's free classrooms")
+            .long_about(
+                "Show today's free classrooms (14 periods). Undergraduate accounts read the campus mobile JWGL (source=mobile_jwgl); graduate accounts and anonymous use (no credentials file) read the public where-to-study.cn source (source=where_to_study, updated_at from upstream, estimated=true when the source may contain estimates). The public query is anonymous but contacts a third party, whose privacy policy records IP, time and normalized route (logs retained 365 days); an empty room does not guarantee the room is unlocked or unoccupied. Undergraduate failures never fall back to the public source.",
+            )
             .arg(
                 Arg::new("campus")
                     .long("campus")
@@ -117,11 +126,15 @@ pub(crate) fn run(
 }
 
 fn run_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcome> {
+    // Selector conflicts are argument errors: refuse them before any
+    // credential, cache or network access, never let one silently win.
+    reject_conflicting_schedule_selectors(matches)?;
     if let Some((subcommand, sub)) = matches.subcommand() {
         return match subcommand {
             "update" => update_schedule(ctx),
             "calendar" => {
                 let selected = current_selection(ctx, local_today()?, false)?;
+                ensure_calendar_consistent(&selected.snapshot)?;
                 Ok(outcome(calendar_payload(&selected)))
             }
             "export" => export_schedule(sub, ctx),
@@ -135,6 +148,8 @@ fn run_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcom
     let selected = current_selection(ctx, today, false)?;
     let snapshot = &selected.snapshot;
     if matches.get_flag("raw") {
+        // A raw dump does not interpret teaching-week dates, so it stays
+        // available for inspecting even a damaged cached grid.
         return Ok(outcome(json!({
             "term": snapshot.term,
             "role": snapshot.role,
@@ -143,32 +158,39 @@ fn run_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcom
             "courses": snapshot.courses,
         })));
     }
+    ensure_calendar_consistent(snapshot)?;
 
     let (start, end, label) = if let Some(date) = matches.get_one::<String>("date") {
         let day = Date::parse(date).expect("clap validated --date");
         ensure_date_in_term(snapshot, day)?;
+        ensure_day_in_teaching_week(snapshot, day)?;
         (day, day, date.clone())
     } else if matches.get_flag("today") {
+        ensure_day_in_teaching_week(snapshot, today)?;
         (today, today, today.iso())
     } else if matches.get_flag("tomorrow") {
         let day = today.add_days(1);
         // Past the term end this is an out-of-range day, not "no classes";
         // report the range exactly like --date does.
         ensure_date_in_term(snapshot, day)?;
+        ensure_day_in_teaching_week(snapshot, day)?;
         (day, day, day.iso())
     } else if let Some(week) = matches.get_one::<u32>("week") {
         let dates = snapshot
             .calendar
             .get(&i64::from(*week))
             .ok_or_else(|| refresh_required(format!("第 {week} 周不在缓存的学期范围内")))?;
-        let mut valid = dates.iter().filter_map(|date| Date::parse(date));
-        let start = valid
-            .next()
+        let start = dates
+            .first()
+            .and_then(|date| Date::parse(date))
             .ok_or_else(|| refresh_required(format!("第 {week} 周没有可用日期")))?;
-        let end = valid.next_back().unwrap_or(start);
+        let end = dates
+            .last()
+            .and_then(|date| Date::parse(date))
+            .unwrap_or(start);
         (start, end, format!("第 {week} 周"))
     } else {
-        let (start, end) = day_range(snapshot, today);
+        let (start, end) = teaching_week_range(snapshot, today)?;
         (start, end, "本周".to_string())
     };
 
@@ -183,6 +205,95 @@ fn run_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcom
         "count": sessions.len(),
         "classes": sessions.into_iter().map(|session| session.data).collect::<Vec<_>>(),
     })))
+}
+
+fn reject_conflicting_schedule_selectors(matches: &ArgMatches) -> CliResult<()> {
+    let mut selectors: Vec<&str> = Vec::new();
+    if matches.get_flag("today") {
+        selectors.push("--today");
+    }
+    if matches.get_flag("tomorrow") {
+        selectors.push("--tomorrow");
+    }
+    if matches.get_one::<String>("date").is_some() {
+        selectors.push("--date");
+    }
+    if matches.get_one::<u32>("week").is_some() {
+        selectors.push("--week");
+    }
+    let subcommand = matches.subcommand().map(|(name, _)| name);
+    if selectors.len() > 1 {
+        return Err(CliError::new(
+            2,
+            "usage",
+            format!(
+                "不能同时使用多个课表选择条件：{}；只能选一个，或不带条件查看本周教学周",
+                selectors.join("、")
+            ),
+            "选择单个条件，例如 `bupt schedule --today` 或 `bupt schedule --week 4`；裸 `bupt schedule` 查看本周教学周。",
+        ));
+    }
+    if matches.get_flag("raw") && (!selectors.is_empty() || subcommand.is_some()) {
+        return Err(CliError::new(
+            2,
+            "usage",
+            "不能同时使用 --raw 与课表选择条件或 schedule 子命令",
+            "裸 `bupt schedule --raw` 只转储缓存课程网格；按日期或周次查询请单独使用一个选择条件或子命令。",
+        ));
+    }
+    if let Some(subcommand_name) = subcommand.filter(|_| !selectors.is_empty()) {
+        return Err(CliError::new(
+            2,
+            "usage",
+            format!(
+                "不能同时使用课表选择条件与 schedule 子命令：{} 与 {}",
+                selectors[0], subcommand_name
+            ),
+            "单独运行子命令（如 `bupt schedule calendar`），或单独使用一个选择条件。",
+        ));
+    }
+    Ok(())
+}
+
+/// A date inside a consistent calendar but between teaching weeks (a
+/// whole-week break): do not guess a week or a no-class answer, and do
+/// not prompt a refresh that would return the same legitimate calendar.
+fn date_not_in_teaching_week(day: Date) -> CliError {
+    CliError::new(
+        2,
+        "usage",
+        format!("日期 {} 未落在任何教学周内", day.iso()),
+        "运行 `bupt schedule calendar` 查看教学周日期，或选择教学周内的日期。",
+    )
+}
+
+fn ensure_day_in_teaching_week(snapshot: &Snapshot, day: Date) -> CliResult<()> {
+    if week_of(snapshot, day).is_none() {
+        return Err(date_not_in_teaching_week(day));
+    }
+    Ok(())
+}
+
+fn teaching_week_range(snapshot: &Snapshot, day: Date) -> CliResult<(Date, Date)> {
+    let iso = day.iso();
+    for dates in snapshot.calendar.values() {
+        if !dates.iter().any(|date| date == &iso) {
+            continue;
+        }
+        let start = dates
+            .first()
+            .and_then(|date| Date::parse(date))
+            .ok_or_else(|| refresh_required(format!("日期 {iso} 所在的教学周缺少可用日期")))?;
+        let end = dates
+            .last()
+            .and_then(|date| Date::parse(date))
+            .unwrap_or(start);
+        return Ok((start, end));
+    }
+    // Never invent a teaching week from the weekday or a term-start
+    // formula: in a consistent calendar an absent date falls in a
+    // whole-week break between teaching weeks, not in a refreshable gap.
+    Err(date_not_in_teaching_week(day))
 }
 
 fn update_schedule(ctx: &mut Context<'_>) -> CliResult<Outcome> {
@@ -276,14 +387,25 @@ fn run_scores_with_mobile(
 }
 
 fn run_classrooms(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcome> {
-    let account = identity::require_authenticated_profile(&ctx.config_dir)?;
-    require_undergraduate(required_role(&account)?, "classrooms")?;
     let campus = matches
         .get_one::<String>("campus")
         .expect("campus has a validated default")
         .clone();
-    let mut auth = mobile_auth(ctx)?;
-    run_classrooms_with_mobile(ctx.transport, &mut auth, &campus)
+    // Identity routing is decided from the local credentials file alone.
+    // A broken file is auth and an unknown role is usage (see
+    // `identity::classrooms_identity`); neither reaches a source. Only a
+    // confirmed undergraduate registration uses the campus mobile JWGL,
+    // and its failures never fall back to the public source.
+    match identity::classrooms_identity(&ctx.config_dir)? {
+        identity::ClassroomsIdentity::Undergraduate => {
+            let mut auth = mobile_auth(ctx)?;
+            run_classrooms_with_mobile(ctx.transport, &mut auth, &campus)
+        }
+        identity::ClassroomsIdentity::Graduate | identity::ClassroomsIdentity::Anonymous => {
+            let now = || unix_seconds() as i64;
+            run_classrooms_with_public(ctx.transport, &campus, &now)
+        }
+    }
 }
 
 fn run_classrooms_with_mobile(
@@ -294,6 +416,14 @@ fn run_classrooms_with_mobile(
     let mut client = mobile_jwgl::MobileJwglClient::new(transport, auth);
     let data = client.today_classrooms(campus)?;
     Ok(outcome(mobile_jwgl::classrooms_payload(campus, &data)))
+}
+
+fn run_classrooms_with_public(
+    transport: &mut dyn Transport,
+    campus: &str,
+    now: &dyn Fn() -> i64,
+) -> CliResult<Outcome> {
+    public_classrooms::fetch_classrooms(transport, campus, now).map(outcome)
 }
 
 fn require_undergraduate(role: Role, command: &str) -> CliResult<()> {
@@ -601,51 +731,105 @@ fn same_existing_file(left: &Path, right: &Path) -> std::io::Result<bool> {
     Ok(fs::canonicalize(left)? == right)
 }
 
-fn validate_refreshed_snapshot(snapshot: &Snapshot, today: Date) -> CliResult<()> {
+/// The one teaching-calendar shape both a refreshed snapshot and a
+/// selected local v2 cache must have before any weekday is interpreted:
+/// week numbers run consecutively from 1, every week lists seven
+/// consecutive Monday-to-Sunday dates, and no date repeats or overlaps
+/// the previous week. Whole calendar weeks may be skipped between two
+/// teaching weeks (a valid break): the dates stay Monday-aligned and
+/// strictly increasing, so the gap between weeks is a whole number of
+/// weeks. Anything else is missing or ambiguous data, never "no class".
+fn calendar_problem(snapshot: &Snapshot) -> Option<String> {
     if snapshot.calendar.is_empty() {
-        return Err(refresh_failed("刷新结果缺少教学周日历，已保留上一份快照"));
+        return Some("缺少教学周日历".to_string());
     }
-    let mut previous_week = None;
+    let mut seen: BTreeSet<Date> = BTreeSet::new();
+    let mut previous_week: Option<i64> = None;
+    let mut previous_last: Option<Date> = None;
     for (week, dates) in &snapshot.calendar {
         if *week <= 0 {
-            return Err(refresh_failed(format!(
-                "刷新结果包含无效周次 {week}，已保留上一份快照"
-            )));
+            return Some(format!("包含无效教学周次 {week}"));
         }
-        if let Some(previous) = previous_week
-            && *week != previous + 1
-        {
-            return Err(refresh_failed(format!(
-                "刷新结果的教学周次不连续（第 {previous} 周后是第 {week} 周），已保留上一份快照"
-            )));
+        match previous_week {
+            None if *week != 1 => {
+                return Some(format!("没有从第 1 教学周开始（首周是第 {week} 周）"));
+            }
+            Some(previous) if *week != previous + 1 => {
+                return Some(format!(
+                    "教学周不连续（第 {previous} 周后缺少第 {} 周，直到第 {week} 周）",
+                    previous + 1
+                ));
+            }
+            _ => {}
         }
-        if previous_week.is_none() && *week != 1 {
-            return Err(refresh_failed(format!(
-                "刷新结果没有从第 1 教学周开始（首周是第 {week} 周），已保留上一份快照"
-            )));
-        }
-        previous_week = Some(*week);
         if dates.len() != WEEKDAYS.len() {
-            return Err(refresh_failed(format!(
-                "刷新结果第 {week} 周不是完整的七天日期，已保留上一份快照"
-            )));
+            return Some(format!(
+                "第 {week} 周不是完整的七天日期（只有 {} 天）",
+                dates.len()
+            ));
         }
+        let mut parsed: Vec<Date> = Vec::with_capacity(dates.len());
         let mut previous: Option<Date> = None;
-        for raw in dates {
+        for (index, raw) in dates.iter().enumerate() {
             let Some(date) = Date::parse(raw) else {
-                return Err(refresh_failed(format!(
-                    "刷新结果第 {week} 周包含无效日期 {raw:?}，已保留上一份快照"
-                )));
+                return Some(format!(
+                    "第 {week} 周的{}包含无效或缺失的日期 {raw:?}",
+                    WEEKDAYS[index]
+                ));
             };
+            if !seen.insert(date) {
+                return Some(format!("第 {week} 周日期重复：{} 重复出现", date.iso()));
+            }
             if let Some(previous) = previous
                 && date != previous.add_days(1)
             {
-                return Err(refresh_failed(format!(
-                    "刷新结果第 {week} 周日期不连续，已保留上一份快照"
-                )));
+                return Some(format!(
+                    "第 {week} 周日期不连续（{} 后不是次日）",
+                    previous.iso()
+                ));
             }
             previous = Some(date);
+            parsed.push(date);
         }
+        if parsed[0].weekday_index() != 0 {
+            return Some(format!(
+                "第 {week} 周不是以星期一开始（首日 {} 不是星期一）",
+                parsed[0].iso()
+            ));
+        }
+        if let Some(previous_last) = previous_last {
+            let first = parsed[0];
+            if first <= previous_last {
+                return Some(format!(
+                    "第 {week} 周日期与上一教学周重复或重叠（{} 不在 {} 之后）",
+                    first.iso(),
+                    previous_last.iso()
+                ));
+            }
+            if (first.to_days() - previous_last.to_days() - 1) % 7 != 0 {
+                return Some(format!(
+                    "第 {week} 周与上一教学周之间的间隔不是整周，日期不自洽"
+                ));
+            }
+        }
+        previous_week = Some(*week);
+        previous_last = Some(parsed[6]);
+    }
+    None
+}
+
+fn ensure_calendar_consistent(snapshot: &Snapshot) -> CliResult<()> {
+    match calendar_problem(snapshot) {
+        Some(problem) => Err(refresh_required(format!(
+            "本地课表日历不完整或不一致：{problem}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn validate_refreshed_snapshot(snapshot: &Snapshot, today: Date) -> CliResult<()> {
+    if let Some(problem) = calendar_problem(snapshot) {
+        return Err(refresh_failed(format!("{problem}，已保留上一份快照")));
     }
     let Some((start, end)) = term_bounds(snapshot) else {
         return Err(refresh_failed(
@@ -733,7 +917,11 @@ fn calendar_payload(selected: &Selected) -> Value {
 fn export_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcome> {
     let selected = current_selection(ctx, local_today()?, false)?;
     let snapshot = &selected.snapshot;
+    // Named course errors from building the sessions come first; only a
+    // snapshot whose courses all export may then be stopped by a damaged
+    // calendar elsewhere. Nothing is written in either case.
     let (content, events) = build_ics(snapshot)?;
+    ensure_calendar_consistent(snapshot)?;
     let out = matches
         .get_one::<String>("out")
         .map(|path| expand_home(path, &ctx.home_dir))
@@ -1098,24 +1286,6 @@ fn week_of(snapshot: &Snapshot, day: Date) -> Option<i64> {
         .map(|(week, _)| *week)
 }
 
-fn day_range(snapshot: &Snapshot, day: Date) -> (Date, Date) {
-    let iso = day.iso();
-    for dates in snapshot.calendar.values() {
-        if !dates.iter().any(|date| date == &iso) {
-            continue;
-        }
-        let Some(first) = dates.first().and_then(|date| Date::parse(date)) else {
-            continue;
-        };
-        let Some(last) = dates.last().and_then(|date| Date::parse(date)) else {
-            continue;
-        };
-        return (first, last);
-    }
-    let monday = day.add_days(-(day.weekday_index() as i64));
-    (monday, monday.add_days(6))
-}
-
 struct Session {
     date: Date,
     week: i64,
@@ -1358,9 +1528,12 @@ mod tests {
     use super::graduate::{GradPage, GradPageSource, GradPages};
     use super::mobile_jwgl::{MobileJwglAuth, MobileJwglToken, MobileTimetableSource};
     use super::*;
-    use crate::transport::Response;
+    use crate::transport::classrooms_scope::ClassroomsTransport;
     use crate::transport::testing::Scripted;
+    use crate::transport::{Request, Response};
+    use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::rc::Rc;
     use tempfile::tempdir;
 
     const USER: &str = "20260001";
@@ -1381,6 +1554,8 @@ mod tests {
         include_str!("../tests/fixtures/contracts/academics/mobile_jwgl_scores.json");
     const MOBILE_CLASSROOMS: &str =
         include_str!("../tests/fixtures/contracts/academics/mobile_jwgl_classrooms.json");
+    const PUBLIC_CLASSROOMS: &str =
+        include_str!("../tests/fixtures/contracts/academics/where_to_study_classrooms.json");
 
     fn today() -> Date {
         Date::parse("2026-09-23").expect("fixed synthetic Wednesday")
@@ -1926,6 +2101,60 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_calendar_checks_inter_week_consistency_but_allows_a_whole_week_break() {
+        fn two_weeks(second_start: Date) -> Snapshot {
+            let mut snapshot = fresh();
+            let dates = (0..7)
+                .map(|offset| second_start.add_days(offset).iso())
+                .collect();
+            snapshot.calendar.insert(2, dates);
+            snapshot
+        }
+
+        // Week 2 starts after a skipped calendar week: both weeks are
+        // Monday-aligned and increasing, so the break is self-consistent.
+        let root = tempdir().unwrap();
+        let config = root.path().join("config");
+        let cache = root.path().join("cache");
+        account(&config);
+        let mut source = FakeSource::with(vec![Ok(two_weeks(monday_of(today()).add_days(14)))]);
+        let selected = select_snapshot(&config, &cache, today(), false, &mut source)
+            .expect("a whole-week break between teaching weeks is valid");
+        assert_eq!(source.calls, 1);
+        assert!(!selected.from_cache);
+        assert_eq!(selected.snapshot.calendar.len(), 2);
+
+        for (label, second_start, needle) in [
+            ("duplicated-first-day", monday_of(today()), "重复"),
+            ("shifted-week", monday_of(today()).add_days(9), "星期一"),
+        ] {
+            let root = tempdir().unwrap();
+            let config = root.path().join("config");
+            let cache = root.path().join("cache");
+            account(&config);
+            save_snapshot(&cache_file(&cache), &stale()).unwrap();
+            let before = read_bytes(&cache_file(&cache));
+            let mut source = FakeSource::with(vec![Ok(two_weeks(second_start))]);
+
+            let error = select_snapshot(&config, &cache, today(), false, &mut source)
+                .expect_err("an inconsistent refreshed calendar must not be served");
+
+            assert_eq!(source.calls, 1, "{label}: exactly one refresh");
+            assert_eq!(error.code, 5, "{label}: upstream failure");
+            assert!(
+                error.message.contains(needle),
+                "{label}: refreshed error must name the inter-week problem ({needle}): {}",
+                error.message
+            );
+            assert_eq!(
+                read_bytes(&cache_file(&cache)),
+                before,
+                "{label}: the previous snapshot must survive"
+            );
+        }
+    }
+
+    #[test]
     fn forced_update_fetches_even_for_a_fresh_snapshot_and_preserves_on_failure() {
         let root = tempdir().unwrap();
         let config = root.path().join("config");
@@ -2390,10 +2619,356 @@ mod tests {
                 .expect("classrooms");
 
         assert_eq!(classrooms.data["campus"], json!("01"));
+        assert_eq!(classrooms.data["source"], json!("mobile_jwgl"));
+        assert_eq!(classrooms.data["updated_at"], Value::Null);
+        assert_eq!(classrooms.data["estimated"], json!(false));
         assert_eq!(classrooms.data["count"], json!(2));
         assert_eq!(
             classrooms.data["periods"][0]["rooms"][0],
             json!({"name":"教一楼-101","capacity":40})
+        );
+    }
+
+    #[test]
+    fn public_classrooms_command_uses_one_anonymous_request_and_no_mobile_auth() {
+        // Beijing noon 2026-12-12 as unix seconds (fixture update_at is
+        // Beijing 01:00 that day).
+        let now = || {
+            time::OffsetDateTime::parse(
+                "2026-12-12T04:00:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .expect("test timestamp")
+            .unix_timestamp()
+        };
+        let mut transport = Scripted::default();
+        queue_mobile(
+            &mut transport,
+            "GET",
+            "https://where-to-study.cn/api/get_data",
+            PUBLIC_CLASSROOMS,
+        );
+        let outcome =
+            run_classrooms_with_public(&mut transport, "04", &now).expect("public classrooms");
+        assert_eq!(outcome.data["source"], json!("where_to_study"));
+        assert_eq!(
+            outcome.data["updated_at"],
+            json!("2026-12-11T17:00:07.187Z")
+        );
+        assert_eq!(outcome.data["estimated"], json!(false));
+        assert_eq!(outcome.data["count"], json!(14));
+        assert_eq!(transport.calls.len(), 1, "one public request, no retries");
+        let call = &transport.calls[0];
+        assert_eq!(call.method, "GET");
+        assert_eq!(call.url, "https://where-to-study.cn/api/get_data");
+        assert!(
+            call.headers.is_empty(),
+            "no token/cookie/referer: {:?}",
+            call.headers
+        );
+        assert!(call.body.is_empty());
+    }
+
+    #[test]
+    fn undergraduate_classrooms_failure_never_falls_back_to_the_public_source() {
+        let mut transport = Scripted::default();
+        transport.expected.push_back((
+            "GET",
+            "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=04".into(),
+            Err(CliError::new(4, "network", "connect failed", "")),
+        ));
+        let mut auth = TestMobileAuth::valid();
+        let error = match run_classrooms_with_mobile(&mut transport, &mut auth, "04") {
+            Ok(_) => panic!("mobile failure must surface"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, 4);
+        assert_eq!(transport.calls.len(), 1, "exactly the mobile request");
+        assert!(
+            transport
+                .calls
+                .iter()
+                .all(|call| !call.url.contains("where-to-study")),
+            "no public fallback attempt: {:?}",
+            transport
+                .calls
+                .iter()
+                .map(|call| &call.url)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Records the request sequence around a `Scripted` transport so a
+    /// boxed composite side stays inspectable after being moved.
+    #[allow(dead_code)]
+    type RecordedCall = (String, String, Vec<(String, String)>, Vec<u8>);
+    struct RecordingTransport {
+        inner: Scripted,
+        journal: Rc<RefCell<Vec<RecordedCall>>>,
+    }
+
+    impl RecordingTransport {
+        fn new(inner: Scripted) -> (Self, Rc<RefCell<Vec<RecordedCall>>>) {
+            let journal = Rc::new(RefCell::new(Vec::new()));
+            (
+                Self {
+                    inner,
+                    journal: Rc::clone(&journal),
+                },
+                journal,
+            )
+        }
+    }
+
+    impl Transport for RecordingTransport {
+        fn send(&mut self, request: Request) -> CliResult<Response> {
+            self.journal.borrow_mut().push((
+                request.method.to_owned(),
+                request.url.clone(),
+                request.headers.clone(),
+                request.body.clone(),
+            ));
+            self.inner.send(request)
+        }
+    }
+
+    #[cfg(unix)]
+    fn seed_classrooms_native_state(root: &Path, mobile: Value) -> (PathBuf, PathBuf, Vec<u8>) {
+        use std::os::unix::fs::PermissionsExt;
+        let config_dir = root.join("config");
+        let cache_dir = root.join("cache");
+        for directory in [&config_dir, &cache_dir] {
+            fs::create_dir_all(directory).expect("create synthetic state directory");
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+                .expect("secure synthetic state directory");
+        }
+        let write = |path: &Path, value: &Value| {
+            let bytes = serde_json::to_vec_pretty(value).expect("serialize synthetic state");
+            fs::write(path, &bytes).expect("write synthetic state");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .expect("secure synthetic state file");
+        };
+        write(
+            &config_dir.join("credentials.json"),
+            &json!({
+                "username": USER,
+                "password": SESSION_PASSWORD,
+                "role": "undergraduate",
+                "session_revision": "TEST-ONLY-REVISION",
+            }),
+        );
+        let session_path = cache_dir.join("session.json");
+        write(
+            &session_path,
+            &json!({
+                "version": 2,
+                "username": USER,
+                "role": "undergraduate",
+                "session_revision": "TEST-ONLY-REVISION",
+                "mobile_jwgl": mobile,
+            }),
+        );
+        let session_before = fs::read(&session_path).expect("read seeded session");
+        (config_dir, cache_dir, session_before)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classrooms_without_a_token_logs_in_once_through_the_composite_then_gets() {
+        let root = tempdir().expect("create synthetic state root");
+        let (config_dir, cache_dir, _) = seed_classrooms_native_state(
+            root.path(),
+            json!({"token": "TEST-ONLY-OLD-TOKEN", "expires_at": 1.0}),
+        );
+        let mut campus = Scripted::default();
+        queue_mobile(
+            &mut campus,
+            "POST",
+            "https://jwglweixin.bupt.edu.cn/bjyddx/login",
+            r#"{"code":"1","data":{"token":"TEST-ONLY-NEW-TOKEN"}}"#,
+        );
+        queue_mobile(
+            &mut campus,
+            "GET",
+            "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=04",
+            MOBILE_CLASSROOMS,
+        );
+        let (campus_side, campus_journal) = RecordingTransport::new(campus);
+        let (public_side, public_journal) = RecordingTransport::new(Scripted::default());
+        let mut composite =
+            ClassroomsTransport::with_transports(Box::new(public_side), Box::new(campus_side));
+        let outcome = {
+            let mut ctx = Context {
+                home_dir: root.path().join("home"),
+                config_dir: config_dir.clone(),
+                cache_dir: cache_dir.clone(),
+                transport: &mut composite,
+            };
+            let mut auth = mobile_auth(&mut ctx).expect("one lazy mobile login");
+            run_classrooms_with_mobile(ctx.transport, &mut auth, "04")
+                .expect("classrooms after login")
+        };
+        assert_eq!(outcome.data["source"], json!("mobile_jwgl"));
+        assert_eq!(outcome.data["count"], json!(2));
+        let sequence: Vec<(String, String)> = campus_journal
+            .borrow()
+            .iter()
+            .map(|(method, url, _, _)| (method.clone(), url.clone()))
+            .collect();
+        assert_eq!(
+            sequence,
+            vec![
+                (
+                    "POST".to_owned(),
+                    "https://jwglweixin.bupt.edu.cn/bjyddx/login".to_owned()
+                ),
+                (
+                    "GET".to_owned(),
+                    "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=04".to_owned()
+                ),
+            ],
+            "exactly one login POST, then the classrooms GET"
+        );
+        let calls = campus_journal.borrow();
+        assert_eq!(
+            String::from_utf8_lossy(&calls[0].3),
+            format!("userNo={USER}&pwd={SESSION_PASSWORD}"),
+            "the login POST carries only the fixed form body"
+        );
+        assert!(
+            calls[0].2.iter().any(|(name, value)| name == "Content-Type"
+                && value == "application/x-www-form-urlencoded"),
+            "login content type: {:?}",
+            calls[0].2
+        );
+        assert!(
+            calls[1]
+                .2
+                .iter()
+                .any(|(name, value)| name == "token" && value == "TEST-ONLY-NEW-TOKEN"),
+            "the GET reuses the just-issued token: {:?}",
+            calls[1].2
+        );
+        drop(calls);
+        assert!(
+            public_journal.borrow().is_empty(),
+            "the public source is never contacted on the undergraduate path"
+        );
+        let session: Value = serde_json::from_slice(
+            &fs::read(cache_dir.join("session.json")).expect("read updated session"),
+        )
+        .expect("updated session parses");
+        assert_eq!(
+            session["mobile_jwgl"]["token"],
+            json!("TEST-ONLY-NEW-TOKEN"),
+            "the issued token is persisted for the next command"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classrooms_with_a_fresh_token_skips_the_login_through_the_composite() {
+        let root = tempdir().expect("create synthetic state root");
+        let (config_dir, cache_dir, session_before) = seed_classrooms_native_state(
+            root.path(),
+            json!({"token": "TEST-ONLY-FRESH-TOKEN", "expires_at": 4102444800.0}),
+        );
+        let mut campus = Scripted::default();
+        queue_mobile(
+            &mut campus,
+            "GET",
+            "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=04",
+            MOBILE_CLASSROOMS,
+        );
+        let (campus_side, campus_journal) = RecordingTransport::new(campus);
+        let (public_side, public_journal) = RecordingTransport::new(Scripted::default());
+        let mut composite =
+            ClassroomsTransport::with_transports(Box::new(public_side), Box::new(campus_side));
+        let outcome = {
+            let mut ctx = Context {
+                home_dir: root.path().join("home"),
+                config_dir: config_dir.clone(),
+                cache_dir: cache_dir.clone(),
+                transport: &mut composite,
+            };
+            let mut auth = mobile_auth(&mut ctx).expect("fresh token is reused");
+            run_classrooms_with_mobile(ctx.transport, &mut auth, "04")
+                .expect("classrooms with the cached token")
+        };
+        assert_eq!(outcome.data["source"], json!("mobile_jwgl"));
+        let calls = campus_journal.borrow();
+        assert_eq!(calls.len(), 1, "no login POST when a token is reusable");
+        assert_eq!(calls[0].0, "GET");
+        assert_eq!(
+            calls[0].1,
+            "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=04"
+        );
+        assert!(
+            calls[0]
+                .2
+                .iter()
+                .any(|(name, value)| name == "token" && value == "TEST-ONLY-FRESH-TOKEN")
+        );
+        drop(calls);
+        assert!(public_journal.borrow().is_empty());
+        assert_eq!(
+            fs::read(cache_dir.join("session.json")).expect("read untouched session"),
+            session_before,
+            "token reuse writes no session state"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classrooms_login_failure_never_falls_back_to_the_public_source() {
+        let root = tempdir().expect("create synthetic state root");
+        let (config_dir, cache_dir, session_before) = seed_classrooms_native_state(
+            root.path(),
+            json!({"token": "TEST-ONLY-OLD-TOKEN", "expires_at": 1.0}),
+        );
+        let mut campus = Scripted::default();
+        campus.expected.push_back((
+            "POST",
+            "https://jwglweixin.bupt.edu.cn/bjyddx/login".to_owned(),
+            Ok(Response {
+                status: 401,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }),
+        ));
+        let (campus_side, campus_journal) = RecordingTransport::new(campus);
+        let (public_side, public_journal) = RecordingTransport::new(Scripted::default());
+        let mut composite =
+            ClassroomsTransport::with_transports(Box::new(public_side), Box::new(campus_side));
+        let error = {
+            let mut ctx = Context {
+                home_dir: root.path().join("home"),
+                config_dir: config_dir.clone(),
+                cache_dir: cache_dir.clone(),
+                transport: &mut composite,
+            };
+            match mobile_auth(&mut ctx) {
+                Ok(_) => panic!("a rejected login must surface before any GET"),
+                Err(error) => error,
+            }
+        };
+        assert_eq!((error.code, error.kind), (3, "auth"), "{error:?}");
+        let calls = campus_journal.borrow();
+        assert_eq!(
+            calls.len(),
+            1,
+            "exactly one login attempt, no retry, no GET"
+        );
+        assert_eq!(calls[0].0, "POST");
+        drop(calls);
+        assert!(
+            public_journal.borrow().is_empty(),
+            "login failure must never divert to the public source"
+        );
+        assert_eq!(
+            fs::read(cache_dir.join("session.json")).expect("read preserved session"),
+            session_before,
+            "a failed login leaves the session bytes untouched"
         );
     }
 
