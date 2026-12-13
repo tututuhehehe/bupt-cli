@@ -135,6 +135,10 @@ Python 基准：`d7c35ef`。合同：`docs/rust-migration.md`。本清单只覆�
 | `classrooms_identity_routes_only_on_a_confirmed_missing_file` | 无凭据文件（含目录不存在）才为匿名；完整本科/研究生登记按角色分流（identity 侧注入） |
 | `classrooms_identity_rejects_broken_files_as_auth_and_unknown_roles_as_usage` | 空对象、缺密码、缺学号、空白学号、损坏 JSON、非对象、凭据路径为目录 → auth 3；角色缺失/未知 → usage 2 |
 | `classrooms_identity_rejects_a_symlink_as_auth` | 凭据 symlink 不是缺失、也不是有效登记 → auth 3 |
+| `classrooms_identity_never_treats_a_dangling_config_link_as_missing` | 配置目录自身或其祖先为悬空软链时不误判匿名（auth 3）；指向既有空目录的软链仍为确认缺失 |
+| `classrooms_without_a_token_logs_in_once_through_the_composite_then_gets` | 无/过期 token：经组合传输向 CampusCurl 侧恰发一次固定移动登录 POST 再发教室 GET，token 落盘，公开侧零调用 |
+| `classrooms_with_a_fresh_token_skips_the_login_through_the_composite` | 已有未过期 token：跳过登录、只发 GET，session 字节不变 |
+| `classrooms_login_failure_never_falls_back_to_the_public_source` | 登录被拒（401→auth 3）只尝试一次、无 GET、session 不变、绝不转第三方 |
 | `design_sample_yields_count_14_with_rooms_in_periods_1_and_3` | 设计合成夹具：`count=14`、第 1/3 节含「示例楼-101」(36)、其余为空、`raw=""`、`source/updated_at/estimated` 正确 |
 | `fetch_sends_one_anonymous_get_without_campus_material` / `public_classrooms_command_uses_one_anonymous_request_and_no_mobile_auth` | 恰一次 GET 到固定公开地址，头与体为空，不调用移动教务鉴权 |
 | `wrong_matrix_shape_or_states_reject_the_whole_query` / `sparse_or_huge_room_ids_reject_without_keying_off_the_maximum` | 错列、13 行、状态 2/-1/布尔/字符串/浮点、键不连续、巨大稀疏 ID 整次 upstream 5 |
@@ -146,7 +150,7 @@ Python 基准：`d7c35ef`。合同：`docs/rust-migration.md`。本清单只覆�
 | `update_time_must_be_a_parseable_rfc3339_string_and_is_preserved` | `update_at` 缺失/不可解析/非字符串 → upstream 5；偏移写法原样保留 |
 | `fetch_http_and_business_errors_are_upstream_without_echoing_the_body` / `fetch_propagates_a_transport_failure_as_a_network_error` | HTTP 非 200、`code` 非数字 0、坏 JSON → upstream 5 且不回显响应体；传输失败 → network 4 且不重试 |
 | `undergraduate_classrooms_failure_never_falls_back_to_the_public_source` | 本科传输失败只发一次校方请求，绝不访问第三方 |
-| `public_reader_*` / `composite_*`（transport 侧） | 公开读取器恰一次有界匿名 GET（禁重定向/重试/配置/头）、假执行器核对参数；组合传输只放行公开精确形状与原移动请求，其余拒绝且不触达任一侧；伪造头/体/查询的公开请求不带校园头重试 |
+| `public_reader_*` / `composite_*`（transport 侧） | 公开读取器恰一次有界匿名 GET（禁重定向/重试/配置/头）、假执行器核对参数；组合传输只放行公开精确形状、原移动登录 POST 与两个教室 GET（进 CampusCurl 既有严格校验），其余主机/方法拒绝且不触达任一侧；伪造头/体/查询的公开请求不带校园头重试 |
 
 ## 实施状态（研究生与本科刷新边界）
 

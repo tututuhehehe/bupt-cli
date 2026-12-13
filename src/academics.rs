@@ -1381,9 +1381,12 @@ mod tests {
     use super::graduate::{GradPage, GradPageSource, GradPages};
     use super::mobile_jwgl::{MobileJwglAuth, MobileJwglToken, MobileTimetableSource};
     use super::*;
-    use crate::transport::Response;
+    use crate::transport::classrooms_scope::ClassroomsTransport;
     use crate::transport::testing::Scripted;
+    use crate::transport::{Request, Response};
+    use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::rc::Rc;
     use tempfile::tempdir;
 
     const USER: &str = "20260001";
@@ -2491,6 +2494,280 @@ mod tests {
                 .iter()
                 .map(|call| &call.url)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// Records the request sequence around a `Scripted` transport so a
+    /// boxed composite side stays inspectable after being moved.
+    #[allow(dead_code)]
+    type RecordedCall = (String, String, Vec<(String, String)>, Vec<u8>);
+    struct RecordingTransport {
+        inner: Scripted,
+        journal: Rc<RefCell<Vec<RecordedCall>>>,
+    }
+
+    impl RecordingTransport {
+        fn new(inner: Scripted) -> (Self, Rc<RefCell<Vec<RecordedCall>>>) {
+            let journal = Rc::new(RefCell::new(Vec::new()));
+            (
+                Self {
+                    inner,
+                    journal: Rc::clone(&journal),
+                },
+                journal,
+            )
+        }
+    }
+
+    impl Transport for RecordingTransport {
+        fn send(&mut self, request: Request) -> CliResult<Response> {
+            self.journal.borrow_mut().push((
+                request.method.to_owned(),
+                request.url.clone(),
+                request.headers.clone(),
+                request.body.clone(),
+            ));
+            self.inner.send(request)
+        }
+    }
+
+    #[cfg(unix)]
+    fn seed_classrooms_native_state(root: &Path, mobile: Value) -> (PathBuf, PathBuf, Vec<u8>) {
+        use std::os::unix::fs::PermissionsExt;
+        let config_dir = root.join("config");
+        let cache_dir = root.join("cache");
+        for directory in [&config_dir, &cache_dir] {
+            fs::create_dir_all(directory).expect("create synthetic state directory");
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+                .expect("secure synthetic state directory");
+        }
+        let write = |path: &Path, value: &Value| {
+            let bytes = serde_json::to_vec_pretty(value).expect("serialize synthetic state");
+            fs::write(path, &bytes).expect("write synthetic state");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .expect("secure synthetic state file");
+        };
+        write(
+            &config_dir.join("credentials.json"),
+            &json!({
+                "username": USER,
+                "password": SESSION_PASSWORD,
+                "role": "undergraduate",
+                "session_revision": "TEST-ONLY-REVISION",
+            }),
+        );
+        let session_path = cache_dir.join("session.json");
+        write(
+            &session_path,
+            &json!({
+                "version": 2,
+                "username": USER,
+                "role": "undergraduate",
+                "session_revision": "TEST-ONLY-REVISION",
+                "mobile_jwgl": mobile,
+            }),
+        );
+        let session_before = fs::read(&session_path).expect("read seeded session");
+        (config_dir, cache_dir, session_before)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classrooms_without_a_token_logs_in_once_through_the_composite_then_gets() {
+        let root = tempdir().expect("create synthetic state root");
+        let (config_dir, cache_dir, _) = seed_classrooms_native_state(
+            root.path(),
+            json!({"token": "TEST-ONLY-OLD-TOKEN", "expires_at": 1.0}),
+        );
+        let mut campus = Scripted::default();
+        queue_mobile(
+            &mut campus,
+            "POST",
+            "https://jwglweixin.bupt.edu.cn/bjyddx/login",
+            r#"{"code":"1","data":{"token":"TEST-ONLY-NEW-TOKEN"}}"#,
+        );
+        queue_mobile(
+            &mut campus,
+            "GET",
+            "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=04",
+            MOBILE_CLASSROOMS,
+        );
+        let (campus_side, campus_journal) = RecordingTransport::new(campus);
+        let (public_side, public_journal) = RecordingTransport::new(Scripted::default());
+        let mut composite =
+            ClassroomsTransport::with_transports(Box::new(public_side), Box::new(campus_side));
+        let outcome = {
+            let mut ctx = Context {
+                home_dir: root.path().join("home"),
+                config_dir: config_dir.clone(),
+                cache_dir: cache_dir.clone(),
+                transport: &mut composite,
+            };
+            let mut auth = mobile_auth(&mut ctx).expect("one lazy mobile login");
+            run_classrooms_with_mobile(ctx.transport, &mut auth, "04")
+                .expect("classrooms after login")
+        };
+        assert_eq!(outcome.data["source"], json!("mobile_jwgl"));
+        assert_eq!(outcome.data["count"], json!(2));
+        let sequence: Vec<(String, String)> = campus_journal
+            .borrow()
+            .iter()
+            .map(|(method, url, _, _)| (method.clone(), url.clone()))
+            .collect();
+        assert_eq!(
+            sequence,
+            vec![
+                (
+                    "POST".to_owned(),
+                    "https://jwglweixin.bupt.edu.cn/bjyddx/login".to_owned()
+                ),
+                (
+                    "GET".to_owned(),
+                    "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=04".to_owned()
+                ),
+            ],
+            "exactly one login POST, then the classrooms GET"
+        );
+        let calls = campus_journal.borrow();
+        assert_eq!(
+            String::from_utf8_lossy(&calls[0].3),
+            format!("userNo={USER}&pwd={SESSION_PASSWORD}"),
+            "the login POST carries only the fixed form body"
+        );
+        assert!(
+            calls[0].2.iter().any(|(name, value)| name == "Content-Type"
+                && value == "application/x-www-form-urlencoded"),
+            "login content type: {:?}",
+            calls[0].2
+        );
+        assert!(
+            calls[1]
+                .2
+                .iter()
+                .any(|(name, value)| name == "token" && value == "TEST-ONLY-NEW-TOKEN"),
+            "the GET reuses the just-issued token: {:?}",
+            calls[1].2
+        );
+        drop(calls);
+        assert!(
+            public_journal.borrow().is_empty(),
+            "the public source is never contacted on the undergraduate path"
+        );
+        let session: Value = serde_json::from_slice(
+            &fs::read(cache_dir.join("session.json")).expect("read updated session"),
+        )
+        .expect("updated session parses");
+        assert_eq!(
+            session["mobile_jwgl"]["token"],
+            json!("TEST-ONLY-NEW-TOKEN"),
+            "the issued token is persisted for the next command"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classrooms_with_a_fresh_token_skips_the_login_through_the_composite() {
+        let root = tempdir().expect("create synthetic state root");
+        let (config_dir, cache_dir, session_before) = seed_classrooms_native_state(
+            root.path(),
+            json!({"token": "TEST-ONLY-FRESH-TOKEN", "expires_at": 4102444800.0}),
+        );
+        let mut campus = Scripted::default();
+        queue_mobile(
+            &mut campus,
+            "GET",
+            "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=04",
+            MOBILE_CLASSROOMS,
+        );
+        let (campus_side, campus_journal) = RecordingTransport::new(campus);
+        let (public_side, public_journal) = RecordingTransport::new(Scripted::default());
+        let mut composite =
+            ClassroomsTransport::with_transports(Box::new(public_side), Box::new(campus_side));
+        let outcome = {
+            let mut ctx = Context {
+                home_dir: root.path().join("home"),
+                config_dir: config_dir.clone(),
+                cache_dir: cache_dir.clone(),
+                transport: &mut composite,
+            };
+            let mut auth = mobile_auth(&mut ctx).expect("fresh token is reused");
+            run_classrooms_with_mobile(ctx.transport, &mut auth, "04")
+                .expect("classrooms with the cached token")
+        };
+        assert_eq!(outcome.data["source"], json!("mobile_jwgl"));
+        let calls = campus_journal.borrow();
+        assert_eq!(calls.len(), 1, "no login POST when a token is reusable");
+        assert_eq!(calls[0].0, "GET");
+        assert_eq!(
+            calls[0].1,
+            "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=04"
+        );
+        assert!(
+            calls[0]
+                .2
+                .iter()
+                .any(|(name, value)| name == "token" && value == "TEST-ONLY-FRESH-TOKEN")
+        );
+        drop(calls);
+        assert!(public_journal.borrow().is_empty());
+        assert_eq!(
+            fs::read(cache_dir.join("session.json")).expect("read untouched session"),
+            session_before,
+            "token reuse writes no session state"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classrooms_login_failure_never_falls_back_to_the_public_source() {
+        let root = tempdir().expect("create synthetic state root");
+        let (config_dir, cache_dir, session_before) = seed_classrooms_native_state(
+            root.path(),
+            json!({"token": "TEST-ONLY-OLD-TOKEN", "expires_at": 1.0}),
+        );
+        let mut campus = Scripted::default();
+        campus.expected.push_back((
+            "POST",
+            "https://jwglweixin.bupt.edu.cn/bjyddx/login".to_owned(),
+            Ok(Response {
+                status: 401,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }),
+        ));
+        let (campus_side, campus_journal) = RecordingTransport::new(campus);
+        let (public_side, public_journal) = RecordingTransport::new(Scripted::default());
+        let mut composite =
+            ClassroomsTransport::with_transports(Box::new(public_side), Box::new(campus_side));
+        let error = {
+            let mut ctx = Context {
+                home_dir: root.path().join("home"),
+                config_dir: config_dir.clone(),
+                cache_dir: cache_dir.clone(),
+                transport: &mut composite,
+            };
+            match mobile_auth(&mut ctx) {
+                Ok(_) => panic!("a rejected login must surface before any GET"),
+                Err(error) => error,
+            }
+        };
+        assert_eq!((error.code, error.kind), (3, "auth"), "{error:?}");
+        let calls = campus_journal.borrow();
+        assert_eq!(
+            calls.len(),
+            1,
+            "exactly one login attempt, no retry, no GET"
+        );
+        assert_eq!(calls[0].0, "POST");
+        drop(calls);
+        assert!(
+            public_journal.borrow().is_empty(),
+            "login failure must never divert to the public source"
+        );
+        assert_eq!(
+            fs::read(cache_dir.join("session.json")).expect("read preserved session"),
+            session_before,
+            "a failed login leaves the session bytes untouched"
         );
     }
 

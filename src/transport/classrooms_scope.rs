@@ -1,10 +1,12 @@
 //! Dedicated two-source transport for `bupt classrooms`.
 //!
-//! The composite accepts exactly two shapes of request and nothing else:
+//! The composite accepts exactly three shapes of request and nothing else:
 //! one anonymous GET of the public where-to-study endpoint with no custom
 //! headers and no body, handled by an independent curl reader, and the
-//! original undergraduate mobile-JWGL `todayClassrooms` GET, handed to
-//! [`super::CampusCurl`] for its own scoped validation. A public-shaped
+//! original undergraduate mobile-JWGL requests — the fixed lazy-login POST
+//! and the two `todayClassrooms` GETs — handed to [`super::CampusCurl`] for
+//! its own scoped validation (including the login route's body and header
+//! rules). A public-shaped
 //! request that is not exactly compliant is refused here; it is never
 //! retried with campus headers, and no other destination is reachable
 //! through this transport. The public host is deliberately absent from the
@@ -19,12 +21,21 @@ const MOBILE_CLASSROOMS_01: &str =
     "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=01";
 const MOBILE_CLASSROOMS_04: &str =
     "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=04";
+/// The fixed lazy mobile-login endpoint used by `identity` when an
+/// undergraduate token is missing or expired. Only this exact POST may
+/// join the two classrooms GETs into the campus transport; the campus
+/// layer revalidates its form body and headers.
+const MOBILE_LOGIN_URL: &str = "https://jwglweixin.bupt.edu.cn/bjyddx/login";
 
 pub(crate) fn is_public_classrooms_request(request: &Request) -> bool {
     request.method == "GET"
         && request.url == PUBLIC_CLASSROOMS_URL
         && request.headers.is_empty()
         && request.body.is_empty()
+}
+
+fn is_mobile_login_request(request: &Request) -> bool {
+    request.method == "POST" && request.url == MOBILE_LOGIN_URL
 }
 
 fn is_mobile_classrooms_request(request: &Request) -> bool {
@@ -82,8 +93,8 @@ impl Transport for PublicClassroomsCurl {
 
 /// Production composite used only for `classrooms` when no transport is
 /// injected: public requests go to the anonymous reader, the original
-/// mobile-JWGL request goes to the campus transport, everything else is
-/// refused without touching either.
+/// mobile-JWGL login POST and classrooms GETs go to the campus transport,
+/// everything else is refused without touching either.
 pub(crate) struct ClassroomsTransport {
     public: Box<dyn Transport>,
     campus: Box<dyn Transport>,
@@ -98,7 +109,7 @@ impl ClassroomsTransport {
     }
 
     #[cfg(test)]
-    fn with_transports(public: Box<dyn Transport>, campus: Box<dyn Transport>) -> Self {
+    pub(crate) fn with_transports(public: Box<dyn Transport>, campus: Box<dyn Transport>) -> Self {
         Self { public, campus }
     }
 }
@@ -108,7 +119,7 @@ impl Transport for ClassroomsTransport {
         if is_public_classrooms_request(&request) {
             return self.public.send(request);
         }
-        if is_mobile_classrooms_request(&request) {
+        if is_mobile_classrooms_request(&request) || is_mobile_login_request(&request) {
             return self.campus.send(request);
         }
         Err(rejected())
@@ -369,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn composite_routes_only_the_two_classrooms_shapes() {
+    fn composite_routes_only_the_classrooms_shapes() {
         let (public, public_journal) = Stub::new();
         let (campus, campus_journal) = Stub::new();
         let mut transport =
@@ -393,6 +404,98 @@ mod tests {
         assert_eq!(public_journal.borrow().calls.len(), 1);
         assert_eq!(campus_journal.borrow().calls[0].1, MOBILE_CLASSROOMS_01);
         assert_eq!(campus_journal.borrow().calls[1].1, MOBILE_CLASSROOMS_04);
+
+        // The one lazy mobile login POST the undergraduate token path may
+        // make (identity/session.rs) must reach the campus transport too:
+        // CampusCurl applies its own strict route/body/header validation.
+        let login = Request {
+            method: "POST",
+            url: "https://jwglweixin.bupt.edu.cn/bjyddx/login".into(),
+            headers: vec![
+                ("User-Agent".into(), "TEST-ONLY-AGENT".into()),
+                ("Accept".into(), "application/json, text/plain, */*".into()),
+                (
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ),
+            ],
+            body: b"userNo=TEST-ONLY&pwd=TEST-ONLY".to_vec(),
+        };
+        transport.send(login).expect("mobile login shape");
+        assert_eq!(campus_journal.borrow().calls.len(), 3);
+        assert_eq!(campus_journal.borrow().calls[2].0, "POST");
+        assert_eq!(
+            campus_journal.borrow().calls[2].1,
+            "https://jwglweixin.bupt.edu.cn/bjyddx/login"
+        );
+        assert_eq!(public_journal.borrow().calls.len(), 1);
+
+        let rejected_campus_material = [
+            // Login-shaped requests that are not the exact fixed POST.
+            Request {
+                method: "GET",
+                url: "https://jwglweixin.bupt.edu.cn/bjyddx/login".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            Request {
+                method: "POST",
+                url: "https://jwglweixin.bupt.edu.cn/bjyddx/login?x=1".into(),
+                headers: Vec::new(),
+                body: b"userNo=TEST-ONLY&pwd=TEST-ONLY".to_vec(),
+            },
+            Request {
+                method: "POST",
+                url: "http://jwglweixin.bupt.edu.cn/bjyddx/login".into(),
+                headers: Vec::new(),
+                body: b"userNo=TEST-ONLY&pwd=TEST-ONLY".to_vec(),
+            },
+            // Other mobile endpoints are campus-capable in general but are
+            // not part of the classrooms command.
+            Request {
+                method: "POST",
+                url: MOBILE_CLASSROOMS_04.into(),
+                headers: vec![("token".into(), "TEST-ONLY".into())],
+                body: Vec::new(),
+            },
+            Request {
+                method: "GET",
+                url: "https://jwglweixin.bupt.edu.cn/bjyddx/student/curriculum".into(),
+                headers: vec![("token".into(), "TEST-ONLY".into())],
+                body: Vec::new(),
+            },
+            Request {
+                method: "POST",
+                url: "https://jwglweixin.bupt.edu.cn/bjyddx/student/termGPA".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            // Campus material aimed at the public endpoint stays refused.
+            Request {
+                method: "GET",
+                url: PUBLIC_CLASSROOMS_URL.into(),
+                headers: vec![("token".into(), "TEST-ONLY".into())],
+                body: Vec::new(),
+            },
+            Request {
+                method: "POST",
+                url: PUBLIC_CLASSROOMS_URL.into(),
+                headers: vec![(
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                )],
+                body: b"userNo=TEST-ONLY&pwd=TEST-ONLY".to_vec(),
+            },
+        ];
+        for request in rejected_campus_material {
+            let error = match transport.send(request) {
+                Ok(_) => panic!("non-classrooms campus shape must be refused"),
+                Err(error) => error,
+            };
+            assert_eq!((error.code, error.kind), (5, "upstream"));
+        }
+        assert_eq!(public_journal.borrow().calls.len(), 1);
+        assert_eq!(campus_journal.borrow().calls.len(), 3);
 
         let rejected_requests = [
             Request {
@@ -446,7 +549,7 @@ mod tests {
         );
         assert_eq!(
             campus_journal.borrow().calls.len(),
-            2,
+            3,
             "refused shapes never reach the campus transport"
         );
     }

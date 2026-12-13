@@ -343,6 +343,10 @@ pub(crate) fn classrooms_identity(config_dir: &Path) -> CliResult<ClassroomsIden
     let path = config_dir.join(CREDENTIALS_FILENAME);
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A missing file under a dangling config-directory link (or
+            // any dangling/non-directory ancestor) only *looks* missing;
+            // it is an abnormal link, never proof of an anonymous caller.
+            reject_dangling_config_ancestors(config_dir)?;
             return Ok(ClassroomsIdentity::Anonymous);
         }
         Err(_) => {
@@ -393,6 +397,36 @@ pub(crate) fn classrooms_identity(config_dir: &Path) -> CliResult<ClassroomsIden
             "运行 `bupt login --role graduate` 或 `--role undergraduate` 重新登记身份。",
         )),
     }
+}
+
+/// Refuse (auth 3) when the config directory or any ancestor is a dangling
+/// symlink or a non-directory. Plain missing components are fine: they are
+/// what a confirmed-missing credentials file looks like.
+fn reject_dangling_config_ancestors(config_dir: &Path) -> CliResult<()> {
+    let auth_error = || {
+        CliError::new(
+            3,
+            "auth",
+            "cannot read the local credentials file",
+            "Check credentials.json permissions/content, then run `bupt login` again.",
+        )
+    };
+    for ancestor in config_dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => match fs::metadata(ancestor) {
+                Ok(target) if target.is_dir() => {}
+                _ => return Err(auth_error()),
+            },
+            Ok(metadata) if !metadata.is_dir() => return Err(auth_error()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(auth_error()),
+        }
+    }
+    Ok(())
 }
 
 /// Load a profile that can open an authenticated command.
@@ -1198,6 +1232,37 @@ mod tests {
         let error =
             classrooms_identity(directory.path()).expect_err("a symlink is not a registration");
         assert_eq!((error.code, error.kind), (3, "auth"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classrooms_identity_never_treats_a_dangling_config_link_as_missing() {
+        // The config directory itself is a dangling symlink: looking up
+        // `credentials.json` underneath it reports NotFound, but that is an
+        // abnormal link, not a confirmed-missing credentials file.
+        let directory = tempdir().expect("create profile root");
+        let dangling = directory.path().join("config-link");
+        std::os::unix::fs::symlink(directory.path().join("missing-target"), &dangling)
+            .expect("create dangling config link");
+        let error =
+            classrooms_identity(&dangling).expect_err("dangling config dir is not anonymous");
+        assert_eq!((error.code, error.kind), (3, "auth"));
+
+        // Same when the dangling link is an ancestor of the config dir.
+        let nested = dangling.join("config");
+        let error = classrooms_identity(&nested).expect_err("dangling ancestor is not anonymous");
+        assert_eq!((error.code, error.kind), (3, "auth"));
+
+        // Control: a symlink to an existing directory with no credentials
+        // file inside it is still a confirmed-missing file.
+        let real = directory.path().join("real-config");
+        fs::create_dir(&real).expect("create real config dir");
+        let linked = directory.path().join("linked-config");
+        std::os::unix::fs::symlink(&real, &linked).expect("create valid config link");
+        assert_eq!(
+            classrooms_identity(&linked).expect("valid link to an empty dir"),
+            ClassroomsIdentity::Anonymous
+        );
     }
 
     #[test]
