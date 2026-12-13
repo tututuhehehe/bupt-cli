@@ -255,12 +255,21 @@ fn reject_conflicting_schedule_selectors(matches: &ArgMatches) -> CliResult<()> 
     Ok(())
 }
 
+/// A date inside a consistent calendar but between teaching weeks (a
+/// whole-week break): do not guess a week or a no-class answer, and do
+/// not prompt a refresh that would return the same legitimate calendar.
+fn date_not_in_teaching_week(day: Date) -> CliError {
+    CliError::new(
+        2,
+        "usage",
+        format!("日期 {} 未落在任何教学周内", day.iso()),
+        "运行 `bupt schedule calendar` 查看教学周日期，或选择教学周内的日期。",
+    )
+}
+
 fn ensure_day_in_teaching_week(snapshot: &Snapshot, day: Date) -> CliResult<()> {
     if week_of(snapshot, day).is_none() {
-        return Err(refresh_required(format!(
-            "日期 {} 不在缓存的任何教学周日期内",
-            day.iso()
-        )));
+        return Err(date_not_in_teaching_week(day));
     }
     Ok(())
 }
@@ -282,10 +291,9 @@ fn teaching_week_range(snapshot: &Snapshot, day: Date) -> CliResult<(Date, Date)
         return Ok((start, end));
     }
     // Never invent a teaching week from the weekday or a term-start
-    // formula: an absent date is missing data, not a no-class day.
-    Err(refresh_required(format!(
-        "日期 {iso} 不在缓存的任何教学周日期内"
-    )))
+    // formula: in a consistent calendar an absent date falls in a
+    // whole-week break between teaching weeks, not in a refreshable gap.
+    Err(date_not_in_teaching_week(day))
 }
 
 fn update_schedule(ctx: &mut Context<'_>) -> CliResult<Outcome> {

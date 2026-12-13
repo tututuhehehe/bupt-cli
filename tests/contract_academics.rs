@@ -1698,44 +1698,18 @@ fn broken_calendar_dates_are_not_reported_as_no_classes() {
             .map(|offset| snapshot.monday.add_days(22 + offset).iso())
             .collect::<Vec<_>>()
     );
-    // A whole calendar week between teaching weeks 4 and 5: the asked
-    // Monday belongs to no teaching week in the snapshot.
-    let mut gap_day = snapshot.entry.clone();
-    for week in 5..=8 {
-        let key = week.to_string();
-        gap_day["calendar"][&key] = json!(
-            (0..7)
-                .map(|offset| snapshot.monday.add_days(7 * (week - 1) + 7 + offset).iso())
-                .collect::<Vec<_>>()
-        );
-    }
-    let gap_date = snapshot.monday.add_days(28).iso();
-
     let bare: Vec<String> = vec!["schedule".to_string()];
-    // The gap case's calendar itself is consistent (a whole-week break);
-    // only the asked gap date has no teaching week, so its calendar view
-    // still succeeds below.
-    let cases: Vec<(Value, Vec<String>, &str, bool)> = vec![
-        (missing_current, bare.clone(), "缺少第 4 周", true),
-        (missing_first, bare.clone(), "第 1 教学周", true),
-        (holed, bare.clone(), "日期", true),
-        (duplicate_within, bare.clone(), "重复", true),
-        (duplicate_across, bare.clone(), "重复", true),
-        (short_week, bare.clone(), "七天", true),
-        (misaligned, bare.clone(), "星期一", true),
-        (
-            gap_day,
-            vec![
-                "schedule".to_string(),
-                "--date".to_string(),
-                gap_date.clone(),
-            ],
-            "schedule update",
-            false,
-        ),
+    let cases: Vec<(Value, Vec<String>, &str)> = vec![
+        (missing_current, bare.clone(), "缺少第 4 周"),
+        (missing_first, bare.clone(), "第 1 教学周"),
+        (holed, bare.clone(), "日期"),
+        (duplicate_within, bare.clone(), "重复"),
+        (duplicate_across, bare.clone(), "重复"),
+        (short_week, bare.clone(), "七天"),
+        (misaligned, bare.clone(), "星期一"),
     ];
 
-    for (entry, args, needle, calendar_broken) in &cases {
+    for (entry, args, needle) in &cases {
         let sandbox = Sandbox::new();
         write_credentials(&sandbox, USER, "graduate");
         let (cache, before) = write_cache(&sandbox, entry);
@@ -1760,17 +1734,127 @@ fn broken_calendar_dates_are_not_reported_as_no_classes() {
         );
         // The calendar view must not present the same broken dates as fact.
         let calendar_args = vec!["schedule".to_string(), "calendar".to_string()];
-        if *calendar_broken {
-            let payload = assert_usage(run_owned(&sandbox, &calendar_args));
-            assert!(
-                error_text(&payload).contains("schedule update"),
-                "calendar view must guide a refresh for a broken calendar: {payload}"
-            );
-        } else {
-            assert_success(&run_owned(&sandbox, &calendar_args));
-        }
+        let payload = assert_usage(run_owned(&sandbox, &calendar_args));
+        assert!(
+            error_text(&payload).contains("schedule update"),
+            "calendar view must guide a refresh for a broken calendar: {payload}"
+        );
         assert_eq!(fs::read(&cache).expect("read cache after calendar"), before);
     }
+}
+
+#[test]
+fn date_in_a_whole_week_break_neither_guesses_nor_prompts_refresh() {
+    // Weeks 4..=8 shifted by one calendar week: week numbers stay
+    // consecutive and Monday-aligned, with a whole-week break between
+    // weeks 3 and 4. The snapshot covers today, and today (the original
+    // week 4) falls inside that break, so no selector may guess a week
+    // or a no-class answer for it -- and a refresh would return the same
+    // legitimate calendar, so the error must not prompt one.
+    let sandbox = Sandbox::new();
+    let snapshot = synthetic_snapshot(USER, "graduate");
+    let mut entry = snapshot.entry.clone();
+    for week in 4..=8 {
+        let key = week.to_string();
+        entry["calendar"][&key] = json!(
+            (0..7)
+                .map(|offset| snapshot.monday.add_days(7 * (week - 1) + 7 + offset).iso())
+                .collect::<Vec<_>>()
+        );
+    }
+    write_credentials(&sandbox, USER, "graduate");
+    let (cache, before) = write_cache(&sandbox, &entry);
+    let today = local_today();
+    let gap_monday = snapshot.monday.add_days(21).iso();
+
+    let usage_cases: Vec<(Vec<String>, String)> = vec![
+        (vec!["schedule".to_string()], today.iso()),
+        (
+            vec!["schedule".to_string(), "--today".to_string()],
+            today.iso(),
+        ),
+        (
+            vec!["schedule".to_string(), "--date".to_string(), today.iso()],
+            today.iso(),
+        ),
+        (
+            vec![
+                "schedule".to_string(),
+                "--date".to_string(),
+                gap_monday.clone(),
+            ],
+            gap_monday.clone(),
+        ),
+    ];
+    for (args, expected_date) in &usage_cases {
+        let payload = assert_usage(run_owned(&sandbox, args));
+        let text = error_text(&payload);
+        assert!(
+            text.contains(expected_date)
+                && text.contains("未落在任何教学周")
+                && text.contains("schedule calendar"),
+            "{args:?}: a break date must be named and pointed at the calendar view: {text}"
+        );
+        assert!(
+            !text.contains("schedule update"),
+            "{args:?}: a legitimate break must not prompt a refresh: {text}"
+        );
+        assert_eq!(
+            fs::read(&cache).expect("read unchanged cache"),
+            before,
+            "{args:?}: a break-date query must preserve the snapshot"
+        );
+    }
+
+    // --tomorrow is in the break too, unless today is the Sunday ending
+    // it, in which case tomorrow is the shifted week 4 Monday.
+    let tomorrow = today.add_days(1);
+    let tomorrow_args = vec!["schedule".to_string(), "--tomorrow".to_string()];
+    if today.weekday_index() == 6 {
+        let payload = assert_success(&run_owned(&sandbox, &tomorrow_args));
+        assert_eq!(payload["week"], json!(4));
+        assert_eq!(payload["range"], json!([tomorrow.iso(), tomorrow.iso()]));
+    } else {
+        let payload = assert_usage(run_owned(&sandbox, &tomorrow_args));
+        let text = error_text(&payload);
+        assert!(
+            text.contains(&tomorrow.iso()) && !text.contains("schedule update"),
+            "--tomorrow in a break must name tomorrow without prompting a refresh: {text}"
+        );
+    }
+
+    // Teaching weeks either side of the break, the calendar view and the
+    // export all remain valid on this legitimate calendar.
+    let week4_monday = snapshot.monday.add_days(28);
+    let payload = assert_success(&run(&sandbox, &["schedule", "--week", "4"]));
+    assert_eq!(payload["week"], json!(4));
+    assert_eq!(
+        payload["range"],
+        json!([week4_monday.iso(), week4_monday.add_days(6).iso()])
+    );
+    assert_eq!(payload["count"], json!(1));
+
+    let payload = assert_success(&run(&sandbox, &["schedule", "calendar"]));
+    assert_eq!(payload["week_count"], json!(8));
+    assert_eq!(payload["weeks"][3]["monday"], json!(week4_monday.iso()));
+
+    let out = sandbox.root().join("break-export.ics");
+    let payload = assert_success(&run(
+        &sandbox,
+        &[
+            "schedule",
+            "export",
+            "--out",
+            out.to_str().unwrap(),
+            "--no-open-folder",
+        ],
+    ));
+    assert_eq!(payload["events"], json!(4));
+    assert!(
+        out.exists(),
+        "export on a break calendar must write the .ics"
+    );
+    assert_eq!(fs::read(&cache).expect("read cache after queries"), before);
 }
 
 #[test]
