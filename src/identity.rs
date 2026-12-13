@@ -323,6 +323,78 @@ pub(crate) fn load_profile(config_dir: &Path) -> CliResult<Option<LocalProfile>>
     load_account(config_dir)
 }
 
+/// Which source `classrooms` may use for the local credentials state.
+///
+/// Only a confirmed-missing credentials file routes to the anonymous public
+/// source. A file that exists but is unreadable, malformed, a symlink or a
+/// non-regular file, or lacks a username/password is an auth error here;
+/// `load_profile` alone cannot distinguish missing-file from missing-username
+/// (both yield `None`), so the file's existence is checked explicitly first.
+/// A complete registration with a missing or unknown role is a usage error:
+/// the identity is never guessed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClassroomsIdentity {
+    Undergraduate,
+    Graduate,
+    Anonymous,
+}
+
+pub(crate) fn classrooms_identity(config_dir: &Path) -> CliResult<ClassroomsIdentity> {
+    let path = config_dir.join(CREDENTIALS_FILENAME);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ClassroomsIdentity::Anonymous);
+        }
+        Err(_) => {
+            return Err(CliError::new(
+                3,
+                "auth",
+                "cannot read the local credentials file",
+                "Check credentials.json permissions/content, then run `bupt login` again.",
+            ));
+        }
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(CliError::new(
+                    3,
+                    "auth",
+                    "cannot read the local credentials file",
+                    "Remove the symlink or non-regular file manually, then run `bupt login` again.",
+                ));
+            }
+        }
+    }
+    let profile = match load_profile(config_dir)? {
+        Some(profile) => profile,
+        None => {
+            return Err(CliError::new(
+                3,
+                "auth",
+                "BUPT credentials are not configured",
+                "Run `bupt login` to save credentials.json.",
+            ));
+        }
+    };
+    if !profile.has_password() {
+        return Err(CliError::new(
+            3,
+            "auth",
+            "BUPT credentials are not configured",
+            "Run `bupt login` to save credentials.json.",
+        ));
+    }
+    match profile.role() {
+        Some(Role::Undergraduate) => Ok(ClassroomsIdentity::Undergraduate),
+        Some(Role::Graduate) => Ok(ClassroomsIdentity::Graduate),
+        None => Err(CliError::new(
+            2,
+            "usage",
+            "账号身份未登记或不受支持",
+            "运行 `bupt login --role graduate` 或 `--role undergraduate` 重新登记身份。",
+        )),
+    }
+}
+
 /// Load a profile that can open an authenticated command.
 ///
 /// This only requires a username and a nonempty saved password. Role remains
@@ -1023,6 +1095,109 @@ mod tests {
                 .expect("load profile")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn classrooms_identity_routes_only_on_a_confirmed_missing_file() {
+        // No file at all (including a missing config directory) is anonymous.
+        let missing_dir = tempdir().expect("create empty profile directory");
+        assert_eq!(
+            classrooms_identity(missing_dir.path()).expect("missing file"),
+            ClassroomsIdentity::Anonymous
+        );
+        assert_eq!(
+            classrooms_identity(&missing_dir.path().join("absent")).expect("missing directory"),
+            ClassroomsIdentity::Anonymous
+        );
+
+        // Complete registrations route by role without any session lookup.
+        for (role, expected) in [
+            ("undergraduate", ClassroomsIdentity::Undergraduate),
+            ("graduate", ClassroomsIdentity::Graduate),
+        ] {
+            let directory = tempdir().expect("create profile directory");
+            write_profile(
+                directory.path(),
+                &serde_json::json!({
+                    "username": LOGIN_USER,
+                    "password": PROFILE_PASSWORD,
+                    "role": role,
+                }),
+            );
+            assert_eq!(
+                classrooms_identity(directory.path()).expect("complete registration"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn classrooms_identity_rejects_broken_files_as_auth_and_unknown_roles_as_usage() {
+        let auth_cases: Vec<Value> = vec![
+            serde_json::json!({}),
+            serde_json::json!({"username": LOGIN_USER, "role": "graduate"}),
+            serde_json::json!({"password": PROFILE_PASSWORD, "role": "graduate"}),
+            serde_json::json!({"username": "  ", "password": PROFILE_PASSWORD, "role": "graduate"}),
+            serde_json::json!({"username": LOGIN_USER, "password": "", "role": "graduate"}),
+        ];
+        for value in auth_cases {
+            let directory = tempdir().expect("create profile directory");
+            write_profile(directory.path(), &value);
+            let error = classrooms_identity(directory.path())
+                .expect_err("incomplete file must not become anonymous");
+            assert_eq!((error.code, error.kind), (3, "auth"), "{value}");
+        }
+
+        // Malformed JSON and a non-object document stay auth errors.
+        for bytes in [b"{not json".as_slice(), b"[]".as_slice()] {
+            let directory = tempdir().expect("create profile directory");
+            fs::write(directory.path().join(CREDENTIALS_FILENAME), bytes)
+                .expect("write malformed profile");
+            let error =
+                classrooms_identity(directory.path()).expect_err("malformed file must be auth");
+            assert_eq!((error.code, error.kind), (3, "auth"));
+        }
+
+        // A directory at the credentials path is not a missing file.
+        let directory = tempdir().expect("create profile directory");
+        fs::create_dir(directory.path().join(CREDENTIALS_FILENAME))
+            .expect("create directory in place of credentials");
+        let error = classrooms_identity(directory.path()).expect_err("directory must be auth");
+        assert_eq!((error.code, error.kind), (3, "auth"));
+
+        // Complete credentials with a missing or unknown role are usage,
+        // never a guess at either source.
+        for value in [
+            serde_json::json!({"username": LOGIN_USER, "password": PROFILE_PASSWORD}),
+            serde_json::json!({"username": LOGIN_USER, "password": PROFILE_PASSWORD, "role": "visitor"}),
+        ] {
+            let directory = tempdir().expect("create profile directory");
+            write_profile(directory.path(), &value);
+            let error = classrooms_identity(directory.path()).expect_err("unknown role");
+            assert_eq!((error.code, error.kind), (2, "usage"), "{value}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classrooms_identity_rejects_a_symlink_as_auth() {
+        let directory = tempdir().expect("create profile directory");
+        let target = directory.path().join("target.json");
+        fs::write(
+            &target,
+            serde_json::to_vec(&serde_json::json!({
+                "username": LOGIN_USER,
+                "password": PROFILE_PASSWORD,
+                "role": "graduate",
+            }))
+            .expect("serialize target"),
+        )
+        .expect("write target");
+        std::os::unix::fs::symlink(&target, directory.path().join(CREDENTIALS_FILENAME))
+            .expect("link credentials");
+        let error =
+            classrooms_identity(directory.path()).expect_err("a symlink is not a registration");
+        assert_eq!((error.code, error.kind), (3, "auth"));
     }
 
     #[test]

@@ -415,6 +415,7 @@ fn transport_failure() -> CliError {
 }
 
 mod cas_wire;
+pub(crate) mod classrooms_scope;
 pub(crate) mod electricity_scope;
 pub(crate) mod graduate_scope;
 pub(crate) mod portal_scope;

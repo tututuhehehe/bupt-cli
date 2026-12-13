@@ -1,0 +1,43 @@
+{
+  "code": 0,
+  "data": {
+    "update_at": "2026-12-11T17:00:07.187Z",
+    "is_fallback": {
+      "沙河": false
+    },
+    "campus_info_map": {
+      "沙河": {
+        "name": "沙河",
+        "building_info_map": {
+          "4": {
+            "name": "示例楼",
+            "classroom_info_map": {
+              "0": {
+                "name": "101",
+                "size": 36,
+                "can_trust": true,
+                "building_id": 4
+              }
+            },
+            "class_matrix": [
+              [0],
+              [1],
+              [0],
+              [1],
+              [1],
+              [1],
+              [1],
+              [1],
+              [1],
+              [1],
+              [1],
+              [1],
+              [1],
+              [1]
+            ]
+          }
+        }
+      }
+    }
+  }
+}

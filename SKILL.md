@@ -19,7 +19,8 @@ Credentials come only from `~/.bupt-cli/credentials.json`, created by `bupt logi
 - `bupt homework verify ID [--resource-id RID ...]`: read-only check that a submission is visible.
 - `bupt schedule --today | --week N`: reads the local snapshot in milliseconds; `bupt schedule update` refreshes it (graduate = direct HTTPS, ~0.8 s; no browser needed). `schedule calendar` maps teaching weeks to dates; `schedule export` writes an `.ics`.
 - `bupt exams`: routed by role; a successful empty result is reported as `count: 0`, never as an error.
-- `bupt scores` / `bupt classrooms --campus 01|04`: undergraduate only.
+- `bupt scores`: undergraduate only.
+- `bupt classrooms --campus 01|04`: today's free classrooms (14 periods). Undergraduate accounts read campus mobile JWGL (`source=mobile_jwgl`, `updated_at=null`, `estimated=false`) and never fall back on failure. Graduate accounts, and anonymous use with no credentials file, read the public where-to-study.cn source (`source=where_to_study`, upstream `updated_at`, `estimated` when the data may include site estimates): one anonymous GET, no credentials/headers; the third party logs IP/time/route (365 days per its privacy policy), and "free" does not guarantee the room is unlocked or unoccupied. A present-but-broken `credentials.json` is auth 3 (never anonymous); a complete registration with an unknown role is usage 2.
 - `bupt library search KEYWORD` / `hold ID` / `ebook ID`: anonymous, no login needed.
 - `bupt electricity --building B --room R`: dorm balance; set the user's own dorm via flags, `BUPT_DORM_*`, or `~/.bupt-cli/config.json` — the built-in value is a placeholder. `electricity buildings --area shahe|xitucheng` lists buildings.
 - `bupt diagnose [--only public,cas,ucloud]`: availability matrix; never submits passwords or writes state.

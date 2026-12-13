@@ -13,6 +13,7 @@ use tempfile::NamedTempFile;
 
 mod graduate;
 pub(crate) mod mobile_jwgl;
+mod public_classrooms;
 
 use graduate::GradPageSource as _;
 
@@ -90,7 +91,10 @@ pub(crate) fn commands() -> Vec<Command> {
                     .help("Filter by semester"),
             ),
         Command::new("classrooms")
-            .about("Show undergraduate classroom availability")
+            .about("Show today's free classrooms")
+            .long_about(
+                "Show today's free classrooms (14 periods). Undergraduate accounts read the campus mobile JWGL (source=mobile_jwgl); graduate accounts and anonymous use (no credentials file) read the public where-to-study.cn source (source=where_to_study, updated_at from upstream, estimated=true when the source may contain estimates). The public query is anonymous but contacts a third party, whose privacy policy records IP, time and normalized route (logs retained 365 days); an empty room does not guarantee the room is unlocked or unoccupied. Undergraduate failures never fall back to the public source.",
+            )
             .arg(
                 Arg::new("campus")
                     .long("campus")
@@ -276,14 +280,25 @@ fn run_scores_with_mobile(
 }
 
 fn run_classrooms(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcome> {
-    let account = identity::require_authenticated_profile(&ctx.config_dir)?;
-    require_undergraduate(required_role(&account)?, "classrooms")?;
     let campus = matches
         .get_one::<String>("campus")
         .expect("campus has a validated default")
         .clone();
-    let mut auth = mobile_auth(ctx)?;
-    run_classrooms_with_mobile(ctx.transport, &mut auth, &campus)
+    // Identity routing is decided from the local credentials file alone.
+    // A broken file is auth and an unknown role is usage (see
+    // `identity::classrooms_identity`); neither reaches a source. Only a
+    // confirmed undergraduate registration uses the campus mobile JWGL,
+    // and its failures never fall back to the public source.
+    match identity::classrooms_identity(&ctx.config_dir)? {
+        identity::ClassroomsIdentity::Undergraduate => {
+            let mut auth = mobile_auth(ctx)?;
+            run_classrooms_with_mobile(ctx.transport, &mut auth, &campus)
+        }
+        identity::ClassroomsIdentity::Graduate | identity::ClassroomsIdentity::Anonymous => {
+            let now = || unix_seconds() as i64;
+            run_classrooms_with_public(ctx.transport, &campus, &now)
+        }
+    }
 }
 
 fn run_classrooms_with_mobile(
@@ -294,6 +309,14 @@ fn run_classrooms_with_mobile(
     let mut client = mobile_jwgl::MobileJwglClient::new(transport, auth);
     let data = client.today_classrooms(campus)?;
     Ok(outcome(mobile_jwgl::classrooms_payload(campus, &data)))
+}
+
+fn run_classrooms_with_public(
+    transport: &mut dyn Transport,
+    campus: &str,
+    now: &dyn Fn() -> i64,
+) -> CliResult<Outcome> {
+    public_classrooms::fetch_classrooms(transport, campus, now).map(outcome)
 }
 
 fn require_undergraduate(role: Role, command: &str) -> CliResult<()> {
@@ -1381,6 +1404,8 @@ mod tests {
         include_str!("../tests/fixtures/contracts/academics/mobile_jwgl_scores.json");
     const MOBILE_CLASSROOMS: &str =
         include_str!("../tests/fixtures/contracts/academics/mobile_jwgl_classrooms.json");
+    const PUBLIC_CLASSROOMS: &str =
+        include_str!("../tests/fixtures/contracts/academics/where_to_study_classrooms.json");
 
     fn today() -> Date {
         Date::parse("2026-09-23").expect("fixed synthetic Wednesday")
@@ -2390,10 +2415,82 @@ mod tests {
                 .expect("classrooms");
 
         assert_eq!(classrooms.data["campus"], json!("01"));
+        assert_eq!(classrooms.data["source"], json!("mobile_jwgl"));
+        assert_eq!(classrooms.data["updated_at"], Value::Null);
+        assert_eq!(classrooms.data["estimated"], json!(false));
         assert_eq!(classrooms.data["count"], json!(2));
         assert_eq!(
             classrooms.data["periods"][0]["rooms"][0],
             json!({"name":"教一楼-101","capacity":40})
+        );
+    }
+
+    #[test]
+    fn public_classrooms_command_uses_one_anonymous_request_and_no_mobile_auth() {
+        // Beijing noon 2026-12-12 as unix seconds (fixture update_at is
+        // Beijing 01:00 that day).
+        let now = || {
+            time::OffsetDateTime::parse(
+                "2026-12-12T04:00:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .expect("test timestamp")
+            .unix_timestamp()
+        };
+        let mut transport = Scripted::default();
+        queue_mobile(
+            &mut transport,
+            "GET",
+            "https://where-to-study.cn/api/get_data",
+            PUBLIC_CLASSROOMS,
+        );
+        let outcome =
+            run_classrooms_with_public(&mut transport, "04", &now).expect("public classrooms");
+        assert_eq!(outcome.data["source"], json!("where_to_study"));
+        assert_eq!(
+            outcome.data["updated_at"],
+            json!("2026-12-11T17:00:07.187Z")
+        );
+        assert_eq!(outcome.data["estimated"], json!(false));
+        assert_eq!(outcome.data["count"], json!(14));
+        assert_eq!(transport.calls.len(), 1, "one public request, no retries");
+        let call = &transport.calls[0];
+        assert_eq!(call.method, "GET");
+        assert_eq!(call.url, "https://where-to-study.cn/api/get_data");
+        assert!(
+            call.headers.is_empty(),
+            "no token/cookie/referer: {:?}",
+            call.headers
+        );
+        assert!(call.body.is_empty());
+    }
+
+    #[test]
+    fn undergraduate_classrooms_failure_never_falls_back_to_the_public_source() {
+        let mut transport = Scripted::default();
+        transport.expected.push_back((
+            "GET",
+            "https://jwglweixin.bupt.edu.cn/bjyddx/todayClassrooms?campusId=04".into(),
+            Err(CliError::new(4, "network", "connect failed", "")),
+        ));
+        let mut auth = TestMobileAuth::valid();
+        let error = match run_classrooms_with_mobile(&mut transport, &mut auth, "04") {
+            Ok(_) => panic!("mobile failure must surface"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, 4);
+        assert_eq!(transport.calls.len(), 1, "exactly the mobile request");
+        assert!(
+            transport
+                .calls
+                .iter()
+                .all(|call| !call.url.contains("where-to-study")),
+            "no public fallback attempt: {:?}",
+            transport
+                .calls
+                .iter()
+                .map(|call| &call.url)
+                .collect::<Vec<_>>()
         );
     }
 

@@ -391,6 +391,9 @@ pub(in crate::academics) fn classrooms_payload(campus: &str, data: &Value) -> Va
         .collect::<Vec<_>>();
     json!({
         "campus": campus,
+        "source": "mobile_jwgl",
+        "updated_at": Value::Null,
+        "estimated": false,
         "count": periods.len(),
         "periods": periods,
     })
@@ -1188,6 +1191,9 @@ mod tests {
         let data: Value = serde_json::from_str(CLASSROOMS).expect("fixture JSON");
         let payload = classrooms_payload("04", data.get("data").unwrap());
         assert_eq!(payload["campus"], json!("04"));
+        assert_eq!(payload["source"], json!("mobile_jwgl"));
+        assert_eq!(payload["updated_at"], Value::Null);
+        assert_eq!(payload["estimated"], json!(false));
         assert_eq!(payload["count"], json!(2));
         assert_eq!(
             payload["periods"][0]["raw"],

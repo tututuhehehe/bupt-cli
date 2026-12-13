@@ -99,7 +99,8 @@ Every command prints compact JSON to stdout (`--pretty` to indent). Errors go to
 | `bupt schedule [--today\|--tomorrow\|--date …\|--week N] [--raw]` | local snapshot reads |
 | `bupt schedule update` / `calendar` / `export [--out PATH]` | refresh / week-to-date table / iCalendar export |
 | `bupt exams` | exam schedule, routed by role; empty results never masquerade as parse failures |
-| `bupt scores` / `bupt classrooms [--campus 01\|04]` | undergraduate scores / free classrooms |
+| `bupt scores` | undergraduate scores |
+| `bupt classrooms [--campus 01\|04]` | today's free classrooms (14 periods): undergraduates read campus mobile JWGL (`source=mobile_jwgl`); graduates/anonymous (no credentials file) use the public where-to-study.cn source (`source=where_to_study` with `updated_at`/`estimated`). Undergraduate failures never fall back to the third party |
 | `bupt library search KEYWORD` / `hold ID` / `ebook ID` | anonymous library lookups |
 | `bupt electricity [--building B] [--room R]` / `buildings [--area …]` | dorm balance / building list; `--building` requires `--room` |
 | `bupt notices [--type …] [--count N]` / `notices show URL` / `notices search KEYWORD` / `notices download URL [--dir DIR] [--force]` / `card` | portal notices (search is notice titles, first page; download saves one notice's attachments) and campus-card balance |
@@ -114,6 +115,7 @@ Retired aliases: `probe`→`diagnose`, `homework list`→`homework`, `schedule e
 - All HTTPS goes through the system `curl` with the request passed via stdin config — passwords, tickets, and cookies never appear in argv
 - Redirects are validated hop by hop; advertised HTTP destinations are upgraded to HTTPS. The one exception is the portal `my.bupt.edu.cn`, which has no HTTPS: validated read paths there go over plain HTTP with no credentials attached (portal cookies go only to the portal itself, and CAS tickets stay on HTTPS)
 - Graduate academics run browserless: no site challenge scripts are executed
+- The public `classrooms` branch sends one anonymous GET to the fixed `where-to-study.cn` endpoint (no credentials or custom headers, redirects never followed); its privacy policy records IP, time and normalized route with raw logs retained 365 days. That source may contain estimates (`estimated=true`) and does not guarantee a room is unoccupied or unlocked; a broken local credentials file is never treated as anonymous
 - Homework submission is read-only by default; `--dry-run` performs zero writes, a confirmed run submits at most once, and unknown outcomes exit 6 pointing at `verify`
 - Uninstall only deletes files the tool itself owns and reports skipped items honestly
 

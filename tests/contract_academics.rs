@@ -940,23 +940,91 @@ fn manual_update_without_a_session_preserves_the_existing_snapshot() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn graduate_accounts_are_refused_by_undergraduate_jwgl_commands() {
+fn graduate_scores_still_refused_by_undergraduate_jwgl_commands() {
     let sandbox = Sandbox::new();
     write_credentials(&sandbox, USER, "graduate");
 
-    for command in ["scores", "classrooms"] {
-        let payload = assert_usage(run(&sandbox, &[command]));
-        let text = error_text(&payload);
+    // `classrooms` is intentionally absent here: graduate accounts now route
+    // to the public source. That success path is covered only by injected
+    // transport tests in-process; a process test must never fetch the real
+    // third-party site.
+    let payload = assert_usage(run(&sandbox, &["scores"]));
+    let text = error_text(&payload);
+    assert!(
+        text.contains("本科教务"),
+        "scores must explain that it reads the undergraduate registrar: {text}"
+    );
+    assert!(
+        fs::read_dir(sandbox.root().join("cache"))
+            .expect("read cache dir")
+            .next()
+            .is_none(),
+        "scores contacted a source before refusing the role"
+    );
+}
+
+#[test]
+fn classrooms_help_discloses_public_source_without_contacting_it() {
+    let sandbox = Sandbox::new();
+    // A corrupt credentials file must not turn `help` into a network call or
+    // an auth gate: help is plain text and reads no business state.
+    fs::write(config_path(&sandbox), b"{not json").expect("write corrupt synthetic credentials");
+    let invocation = run(&sandbox, &["help", "classrooms"]);
+    assert_eq!(invocation.code(), 0);
+    let text = String::from_utf8_lossy(&invocation.0.stdout);
+    assert!(
+        text.contains("where-to-study"),
+        "classrooms help must disclose the public source: {text}"
+    );
+}
+
+#[test]
+fn classrooms_rejects_corrupt_or_incomplete_credentials_as_auth() {
+    // A credentials file that exists but cannot prove a complete registration
+    // is never treated as anonymous: no source is contacted and no state is
+    // created. Only a confirmed-missing file may use the public source, and
+    // that success path is covered by injected transport tests (a process
+    // test would fetch the real site).
+    let cases: &[(&str, Vec<u8>)] = &[
+        ("corrupt", b"{not json".to_vec()),
+        ("empty-object", b"{}".to_vec()),
+        (
+            "missing-password",
+            serde_json::to_vec(&json!({"username": USER, "role": "graduate"})).unwrap(),
+        ),
+        (
+            "missing-username",
+            serde_json::to_vec(&json!({"password": PASSWORD, "role": "graduate"})).unwrap(),
+        ),
+    ];
+    for (label, bytes) in cases {
+        let sandbox = Sandbox::new();
+        fs::write(config_path(&sandbox), bytes).expect("write synthetic credentials");
+        let invocation = run(&sandbox, &["classrooms"]);
+        assert_eq!(
+            invocation.code(),
+            3,
+            "{label}: broken local config must be auth 3, not anonymous; stdout={:?}; stderr={:?}",
+            String::from_utf8_lossy(&invocation.0.stdout),
+            String::from_utf8_lossy(&invocation.0.stderr)
+        );
         assert!(
-            text.contains("本科教务"),
-            "{command} must explain that it reads the undergraduate registrar: {text}"
+            invocation.0.stdout.is_empty(),
+            "{label}: no success document"
+        );
+        let payload = invocation.stderr_json();
+        assert_schema(&payload);
+        assert_eq!(
+            payload["error"]["type"],
+            json!("auth"),
+            "{label}: {payload}"
         );
         assert!(
             fs::read_dir(sandbox.root().join("cache"))
                 .expect("read cache dir")
                 .next()
                 .is_none(),
-            "{command} contacted a source before refusing the role"
+            "{label}: must not create cache/session state"
         );
     }
 }

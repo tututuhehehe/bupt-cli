@@ -13,7 +13,7 @@
 - **统一身份认证（CAS）登录**：交互式保存账号，一套密码通用于北邮各系统；只读命令按需建立会话，不重复提交密码
 - **云邮教学空间（UCloud）**：课程列表、作业列表/详情/附件下载、提交前预演与只读核验；真实提交需 `--i-confirm-submit`
 - **研究生教务（yjxt）**：学期课表、教学日历、考试安排、iCalendar 导出，全程**直连 HTTPS，不需要浏览器**
-- **本科教务（移动 JWGL）**：课表、考试、成绩、空教室
+- **本科教务（移动 JWGL）**：课表、考试、成绩、空教室（研究生/匿名空教室走公开来源，见命令表）
 - **图书馆**（`opac.bupt.edu.cn`）：书目检索、馆藏位置、电子版链接，**匿名可用**
 - **信息门户**（`my.bupt.edu.cn`）：通知公告、饭卡余额
 - **宿舍电费**（`app.bupt.edu.cn`）：沙河 / 西土城楼栋与余额
@@ -123,7 +123,8 @@ bupt electricity buildings --area shahe        # 或 xitucheng
 | `bupt schedule calendar` | 教学周 → 日期对照 |
 | `bupt schedule export [--out PATH]` | 导出 iCalendar（默认 `~/Downloads/bupt-<学期>.ics`） |
 | `bupt exams` | 考试安排，按身份路由数据源；空结果与解析失败严格区分 |
-| `bupt scores` / `bupt classrooms [--campus 01\|04]` | 本科成绩 / 空教室 |
+| `bupt scores` | 本科成绩 |
+| `bupt classrooms [--campus 01\|04]` | 今日空教室（14 节）：本科直连校方移动教务（`source=mobile_jwgl`）；研究生或无凭据文件时用公开来源 where-to-study.cn（`source=where_to_study`，带 `updated_at`/`estimated`）。本科失败不改查第三方 |
 | `bupt library search KEYWORD [--page N] [--page-size N] [--location CAMPUS] [--with-ebook]` | 匿名书目检索 |
 | `bupt library hold RECCTRLID` / `bupt library ebook RECCTRLID` | 馆藏位置 / 电子资源链接 |
 | `bupt electricity [--building B] [--room R] [--floor F] [--threshold N]` | 宿舍电费余额；传 `--building` 必须同时传 `--room` |
@@ -141,6 +142,7 @@ bupt electricity buildings --area shahe        # 或 xitucheng
 - 所有请求走系统 `curl`（参数经 stdin 配置，命令行不出现密码/票据/Cookie）
 - 跳转逐个校验：CAS/教务/电费只接受已验证的 HTTPS 主机，站点宣告的 HTTP 一律升级；唯一例外是门户 `my.bupt.edu.cn`——该主机没有 HTTPS，只对已验证的读取路径走明文 HTTP，且不附带任何凭据（Cookie 只发给门户本身，CAS 票据仍走 HTTPS）
 - 研究生教务**不启动浏览器**、不执行站点脚本、不读取浏览器配置
+- `classrooms` 的公开分支只发一次匿名 GET 到固定的 `where-to-study.cn`（无凭据、无自定义头、重定向不跟随）；站方隐私说明称其记录 IP、时间和规范化路由、原始日志保留 365 天。该来源可能含推算（`estimated=true`），且不保证房间未占用或已开门；损坏的本地凭据文件不会被当作匿名
 - 作业提交默认只读；`--dry-run` 零写入；确认后至多一次提交，结果不明时退出 6 并指向只读核验
 - 卸载有护栏：只删「bupt 自己的」数据，混合目录整目录跳过并如实报告
 
