@@ -381,6 +381,36 @@ fn help_topics_list_the_canonical_nested_commands() {
 }
 
 #[test]
+fn help_topics_name_sources_filters_and_id_routes_concisely() {
+    let sandbox = Sandbox::new();
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["help", "notices", "search"], &["public admissions site"]),
+        (&["help", "homework"], &["by publish time, not deadline"]),
+        (
+            &["help", "library", "search"],
+            &["library ebook <RECCTRLID>", "extra requests"],
+        ),
+        (&["help", "library", "ebook"], &["Record id"]),
+    ];
+    for (args, needles) in cases {
+        let help = assert_text_output(&sandbox.run(args));
+        for needle in *needles {
+            assert!(
+                help.contains(needle),
+                "`bupt {}` help must contain {needle:?}:\n{help}",
+                args.join(" ")
+            );
+        }
+        assert!(
+            help.len() < 2048,
+            "`bupt {}` help must stay a short hint, not a manual page ({} bytes):\n{help}",
+            args.join(" "),
+            help.len()
+        );
+    }
+}
+
+#[test]
 fn unknown_help_topics_are_usage_errors_on_stderr() {
     let sandbox = Sandbox::new();
 

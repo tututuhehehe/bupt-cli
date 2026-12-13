@@ -1071,6 +1071,26 @@ fn diagnose_skips_authenticated_checks_without_session_and_does_not_write() {
 }
 
 #[test]
+fn status_note_distinguishes_a_local_estimate_from_a_live_service_check() {
+    let sandbox = Sandbox::new();
+    let inv = run_with_env(&sandbox, &["status"], &[]);
+    let payload = success(&inv);
+    // The calculation and fields stay; only the guidance changes.
+    assert_eq!(payload["locally_valid"], json!(false));
+    let note = payload["note"].as_str().expect("status note");
+    for needle in ["local", "estimate", "specific command", "diagnose"] {
+        assert!(
+            note.contains(needle),
+            "status note must contain {needle:?}: {note}"
+        );
+    }
+    assert!(
+        note.contains("only") && note.contains("troubleshooting"),
+        "status note must not send every run to diagnose: {note}"
+    );
+}
+
+#[test]
 fn diagnose_unknown_group_is_usage_before_io() {
     let sandbox = Sandbox::new();
     seed_credentials(&sandbox, CREDENTIALS);

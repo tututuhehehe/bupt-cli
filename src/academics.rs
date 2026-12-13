@@ -3,7 +3,7 @@ use crate::identity::{self, LocalProfile, Role};
 use crate::transport::Transport;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,10 @@ pub(crate) fn commands() -> Vec<Command> {
     vec![
         Command::new("schedule")
             .about("Read the campus timetable from the local snapshot")
+            .long_about(
+                "Without a selector: the current teaching week (containing today).\n\
+                 `week` in the output is that teaching week. Use only one selector.",
+            )
             .arg(
                 Arg::new("today")
                     .long("today")
@@ -81,7 +85,8 @@ pub(crate) fn commands() -> Vec<Command> {
                             .help("Do not reveal the file in the file manager"),
                     ),
             ),
-        Command::new("exams").about("Show exam information for the account's role"),
+        Command::new("exams")
+            .about("Show enrolled-course exams for the account's role (not admission exams)"),
         Command::new("scores")
             .about("Show undergraduate scores")
             .arg(
@@ -121,11 +126,15 @@ pub(crate) fn run(
 }
 
 fn run_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcome> {
+    // Selector conflicts are argument errors: refuse them before any
+    // credential, cache or network access, never let one silently win.
+    reject_conflicting_schedule_selectors(matches)?;
     if let Some((subcommand, sub)) = matches.subcommand() {
         return match subcommand {
             "update" => update_schedule(ctx),
             "calendar" => {
                 let selected = current_selection(ctx, local_today()?, false)?;
+                ensure_calendar_consistent(&selected.snapshot)?;
                 Ok(outcome(calendar_payload(&selected)))
             }
             "export" => export_schedule(sub, ctx),
@@ -139,6 +148,8 @@ fn run_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcom
     let selected = current_selection(ctx, today, false)?;
     let snapshot = &selected.snapshot;
     if matches.get_flag("raw") {
+        // A raw dump does not interpret teaching-week dates, so it stays
+        // available for inspecting even a damaged cached grid.
         return Ok(outcome(json!({
             "term": snapshot.term,
             "role": snapshot.role,
@@ -147,32 +158,39 @@ fn run_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcom
             "courses": snapshot.courses,
         })));
     }
+    ensure_calendar_consistent(snapshot)?;
 
     let (start, end, label) = if let Some(date) = matches.get_one::<String>("date") {
         let day = Date::parse(date).expect("clap validated --date");
         ensure_date_in_term(snapshot, day)?;
+        ensure_day_in_teaching_week(snapshot, day)?;
         (day, day, date.clone())
     } else if matches.get_flag("today") {
+        ensure_day_in_teaching_week(snapshot, today)?;
         (today, today, today.iso())
     } else if matches.get_flag("tomorrow") {
         let day = today.add_days(1);
         // Past the term end this is an out-of-range day, not "no classes";
         // report the range exactly like --date does.
         ensure_date_in_term(snapshot, day)?;
+        ensure_day_in_teaching_week(snapshot, day)?;
         (day, day, day.iso())
     } else if let Some(week) = matches.get_one::<u32>("week") {
         let dates = snapshot
             .calendar
             .get(&i64::from(*week))
             .ok_or_else(|| refresh_required(format!("第 {week} 周不在缓存的学期范围内")))?;
-        let mut valid = dates.iter().filter_map(|date| Date::parse(date));
-        let start = valid
-            .next()
+        let start = dates
+            .first()
+            .and_then(|date| Date::parse(date))
             .ok_or_else(|| refresh_required(format!("第 {week} 周没有可用日期")))?;
-        let end = valid.next_back().unwrap_or(start);
+        let end = dates
+            .last()
+            .and_then(|date| Date::parse(date))
+            .unwrap_or(start);
         (start, end, format!("第 {week} 周"))
     } else {
-        let (start, end) = day_range(snapshot, today);
+        let (start, end) = teaching_week_range(snapshot, today)?;
         (start, end, "本周".to_string())
     };
 
@@ -187,6 +205,87 @@ fn run_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcom
         "count": sessions.len(),
         "classes": sessions.into_iter().map(|session| session.data).collect::<Vec<_>>(),
     })))
+}
+
+fn reject_conflicting_schedule_selectors(matches: &ArgMatches) -> CliResult<()> {
+    let mut selectors: Vec<&str> = Vec::new();
+    if matches.get_flag("today") {
+        selectors.push("--today");
+    }
+    if matches.get_flag("tomorrow") {
+        selectors.push("--tomorrow");
+    }
+    if matches.get_one::<String>("date").is_some() {
+        selectors.push("--date");
+    }
+    if matches.get_one::<u32>("week").is_some() {
+        selectors.push("--week");
+    }
+    let subcommand = matches.subcommand().map(|(name, _)| name);
+    if selectors.len() > 1 {
+        return Err(CliError::new(
+            2,
+            "usage",
+            format!(
+                "不能同时使用多个课表选择条件：{}；只能选一个，或不带条件查看本周教学周",
+                selectors.join("、")
+            ),
+            "选择单个条件，例如 `bupt schedule --today` 或 `bupt schedule --week 4`；裸 `bupt schedule` 查看本周教学周。",
+        ));
+    }
+    if matches.get_flag("raw") && (!selectors.is_empty() || subcommand.is_some()) {
+        return Err(CliError::new(
+            2,
+            "usage",
+            "不能同时使用 --raw 与课表选择条件或 schedule 子命令",
+            "裸 `bupt schedule --raw` 只转储缓存课程网格；按日期或周次查询请单独使用一个选择条件或子命令。",
+        ));
+    }
+    if let Some(subcommand_name) = subcommand.filter(|_| !selectors.is_empty()) {
+        return Err(CliError::new(
+            2,
+            "usage",
+            format!(
+                "不能同时使用课表选择条件与 schedule 子命令：{} 与 {}",
+                selectors[0], subcommand_name
+            ),
+            "单独运行子命令（如 `bupt schedule calendar`），或单独使用一个选择条件。",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_day_in_teaching_week(snapshot: &Snapshot, day: Date) -> CliResult<()> {
+    if week_of(snapshot, day).is_none() {
+        return Err(refresh_required(format!(
+            "日期 {} 不在缓存的任何教学周日期内",
+            day.iso()
+        )));
+    }
+    Ok(())
+}
+
+fn teaching_week_range(snapshot: &Snapshot, day: Date) -> CliResult<(Date, Date)> {
+    let iso = day.iso();
+    for dates in snapshot.calendar.values() {
+        if !dates.iter().any(|date| date == &iso) {
+            continue;
+        }
+        let start = dates
+            .first()
+            .and_then(|date| Date::parse(date))
+            .ok_or_else(|| refresh_required(format!("日期 {iso} 所在的教学周缺少可用日期")))?;
+        let end = dates
+            .last()
+            .and_then(|date| Date::parse(date))
+            .unwrap_or(start);
+        return Ok((start, end));
+    }
+    // Never invent a teaching week from the weekday or a term-start
+    // formula: an absent date is missing data, not a no-class day.
+    Err(refresh_required(format!(
+        "日期 {iso} 不在缓存的任何教学周日期内"
+    )))
 }
 
 fn update_schedule(ctx: &mut Context<'_>) -> CliResult<Outcome> {
@@ -624,51 +723,105 @@ fn same_existing_file(left: &Path, right: &Path) -> std::io::Result<bool> {
     Ok(fs::canonicalize(left)? == right)
 }
 
-fn validate_refreshed_snapshot(snapshot: &Snapshot, today: Date) -> CliResult<()> {
+/// The one teaching-calendar shape both a refreshed snapshot and a
+/// selected local v2 cache must have before any weekday is interpreted:
+/// week numbers run consecutively from 1, every week lists seven
+/// consecutive Monday-to-Sunday dates, and no date repeats or overlaps
+/// the previous week. Whole calendar weeks may be skipped between two
+/// teaching weeks (a valid break): the dates stay Monday-aligned and
+/// strictly increasing, so the gap between weeks is a whole number of
+/// weeks. Anything else is missing or ambiguous data, never "no class".
+fn calendar_problem(snapshot: &Snapshot) -> Option<String> {
     if snapshot.calendar.is_empty() {
-        return Err(refresh_failed("刷新结果缺少教学周日历，已保留上一份快照"));
+        return Some("缺少教学周日历".to_string());
     }
-    let mut previous_week = None;
+    let mut seen: BTreeSet<Date> = BTreeSet::new();
+    let mut previous_week: Option<i64> = None;
+    let mut previous_last: Option<Date> = None;
     for (week, dates) in &snapshot.calendar {
         if *week <= 0 {
-            return Err(refresh_failed(format!(
-                "刷新结果包含无效周次 {week}，已保留上一份快照"
-            )));
+            return Some(format!("包含无效教学周次 {week}"));
         }
-        if let Some(previous) = previous_week
-            && *week != previous + 1
-        {
-            return Err(refresh_failed(format!(
-                "刷新结果的教学周次不连续（第 {previous} 周后是第 {week} 周），已保留上一份快照"
-            )));
+        match previous_week {
+            None if *week != 1 => {
+                return Some(format!("没有从第 1 教学周开始（首周是第 {week} 周）"));
+            }
+            Some(previous) if *week != previous + 1 => {
+                return Some(format!(
+                    "教学周不连续（第 {previous} 周后缺少第 {} 周，直到第 {week} 周）",
+                    previous + 1
+                ));
+            }
+            _ => {}
         }
-        if previous_week.is_none() && *week != 1 {
-            return Err(refresh_failed(format!(
-                "刷新结果没有从第 1 教学周开始（首周是第 {week} 周），已保留上一份快照"
-            )));
-        }
-        previous_week = Some(*week);
         if dates.len() != WEEKDAYS.len() {
-            return Err(refresh_failed(format!(
-                "刷新结果第 {week} 周不是完整的七天日期，已保留上一份快照"
-            )));
+            return Some(format!(
+                "第 {week} 周不是完整的七天日期（只有 {} 天）",
+                dates.len()
+            ));
         }
+        let mut parsed: Vec<Date> = Vec::with_capacity(dates.len());
         let mut previous: Option<Date> = None;
-        for raw in dates {
+        for (index, raw) in dates.iter().enumerate() {
             let Some(date) = Date::parse(raw) else {
-                return Err(refresh_failed(format!(
-                    "刷新结果第 {week} 周包含无效日期 {raw:?}，已保留上一份快照"
-                )));
+                return Some(format!(
+                    "第 {week} 周的{}包含无效或缺失的日期 {raw:?}",
+                    WEEKDAYS[index]
+                ));
             };
+            if !seen.insert(date) {
+                return Some(format!("第 {week} 周日期重复：{} 重复出现", date.iso()));
+            }
             if let Some(previous) = previous
                 && date != previous.add_days(1)
             {
-                return Err(refresh_failed(format!(
-                    "刷新结果第 {week} 周日期不连续，已保留上一份快照"
-                )));
+                return Some(format!(
+                    "第 {week} 周日期不连续（{} 后不是次日）",
+                    previous.iso()
+                ));
             }
             previous = Some(date);
+            parsed.push(date);
         }
+        if parsed[0].weekday_index() != 0 {
+            return Some(format!(
+                "第 {week} 周不是以星期一开始（首日 {} 不是星期一）",
+                parsed[0].iso()
+            ));
+        }
+        if let Some(previous_last) = previous_last {
+            let first = parsed[0];
+            if first <= previous_last {
+                return Some(format!(
+                    "第 {week} 周日期与上一教学周重复或重叠（{} 不在 {} 之后）",
+                    first.iso(),
+                    previous_last.iso()
+                ));
+            }
+            if (first.to_days() - previous_last.to_days() - 1) % 7 != 0 {
+                return Some(format!(
+                    "第 {week} 周与上一教学周之间的间隔不是整周，日期不自洽"
+                ));
+            }
+        }
+        previous_week = Some(*week);
+        previous_last = Some(parsed[6]);
+    }
+    None
+}
+
+fn ensure_calendar_consistent(snapshot: &Snapshot) -> CliResult<()> {
+    match calendar_problem(snapshot) {
+        Some(problem) => Err(refresh_required(format!(
+            "本地课表日历不完整或不一致：{problem}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn validate_refreshed_snapshot(snapshot: &Snapshot, today: Date) -> CliResult<()> {
+    if let Some(problem) = calendar_problem(snapshot) {
+        return Err(refresh_failed(format!("{problem}，已保留上一份快照")));
     }
     let Some((start, end)) = term_bounds(snapshot) else {
         return Err(refresh_failed(
@@ -756,7 +909,11 @@ fn calendar_payload(selected: &Selected) -> Value {
 fn export_schedule(matches: &ArgMatches, ctx: &mut Context<'_>) -> CliResult<Outcome> {
     let selected = current_selection(ctx, local_today()?, false)?;
     let snapshot = &selected.snapshot;
+    // Named course errors from building the sessions come first; only a
+    // snapshot whose courses all export may then be stopped by a damaged
+    // calendar elsewhere. Nothing is written in either case.
     let (content, events) = build_ics(snapshot)?;
+    ensure_calendar_consistent(snapshot)?;
     let out = matches
         .get_one::<String>("out")
         .map(|path| expand_home(path, &ctx.home_dir))
@@ -1119,24 +1276,6 @@ fn week_of(snapshot: &Snapshot, day: Date) -> Option<i64> {
         .iter()
         .find(|(_, dates)| dates.iter().any(|date| date == &iso))
         .map(|(week, _)| *week)
-}
-
-fn day_range(snapshot: &Snapshot, day: Date) -> (Date, Date) {
-    let iso = day.iso();
-    for dates in snapshot.calendar.values() {
-        if !dates.iter().any(|date| date == &iso) {
-            continue;
-        }
-        let Some(first) = dates.first().and_then(|date| Date::parse(date)) else {
-            continue;
-        };
-        let Some(last) = dates.last().and_then(|date| Date::parse(date)) else {
-            continue;
-        };
-        return (first, last);
-    }
-    let monday = day.add_days(-(day.weekday_index() as i64));
-    (monday, monday.add_days(6))
 }
 
 struct Session {
@@ -1949,6 +2088,60 @@ mod tests {
             assert!(
                 !cache_file(&cache).with_extension("json.tmp").exists(),
                 "{label}: no temporary cache is left behind"
+            );
+        }
+    }
+
+    #[test]
+    fn refreshed_calendar_checks_inter_week_consistency_but_allows_a_whole_week_break() {
+        fn two_weeks(second_start: Date) -> Snapshot {
+            let mut snapshot = fresh();
+            let dates = (0..7)
+                .map(|offset| second_start.add_days(offset).iso())
+                .collect();
+            snapshot.calendar.insert(2, dates);
+            snapshot
+        }
+
+        // Week 2 starts after a skipped calendar week: both weeks are
+        // Monday-aligned and increasing, so the break is self-consistent.
+        let root = tempdir().unwrap();
+        let config = root.path().join("config");
+        let cache = root.path().join("cache");
+        account(&config);
+        let mut source = FakeSource::with(vec![Ok(two_weeks(monday_of(today()).add_days(14)))]);
+        let selected = select_snapshot(&config, &cache, today(), false, &mut source)
+            .expect("a whole-week break between teaching weeks is valid");
+        assert_eq!(source.calls, 1);
+        assert!(!selected.from_cache);
+        assert_eq!(selected.snapshot.calendar.len(), 2);
+
+        for (label, second_start, needle) in [
+            ("duplicated-first-day", monday_of(today()), "重复"),
+            ("shifted-week", monday_of(today()).add_days(9), "星期一"),
+        ] {
+            let root = tempdir().unwrap();
+            let config = root.path().join("config");
+            let cache = root.path().join("cache");
+            account(&config);
+            save_snapshot(&cache_file(&cache), &stale()).unwrap();
+            let before = read_bytes(&cache_file(&cache));
+            let mut source = FakeSource::with(vec![Ok(two_weeks(second_start))]);
+
+            let error = select_snapshot(&config, &cache, today(), false, &mut source)
+                .expect_err("an inconsistent refreshed calendar must not be served");
+
+            assert_eq!(source.calls, 1, "{label}: exactly one refresh");
+            assert_eq!(error.code, 5, "{label}: upstream failure");
+            assert!(
+                error.message.contains(needle),
+                "{label}: refreshed error must name the inter-week problem ({needle}): {}",
+                error.message
+            );
+            assert_eq!(
+                read_bytes(&cache_file(&cache)),
+                before,
+                "{label}: the previous snapshot must survive"
             );
         }
     }

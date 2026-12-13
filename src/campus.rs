@@ -23,6 +23,10 @@ pub(crate) fn commands() -> Vec<Command> {
             .subcommand(
                 Command::new("search")
                     .about("Find a title")
+                    .long_about(
+                        "Find a title, then check one selected book.\n\
+                         Use `library hold <RECCTRLID>` or `library ebook <RECCTRLID>` for that book.",
+                    )
                     .arg(Arg::new("keyword").required(true).value_name("KEYWORD"))
                     .arg(
                         Arg::new("page")
@@ -45,18 +49,29 @@ pub(crate) fn commands() -> Vec<Command> {
                     .arg(
                         Arg::new("with-ebook")
                             .long("with-ebook")
-                            .action(ArgAction::SetTrue),
+                            .action(ArgAction::SetTrue)
+                            .help("Also query ebooks for all results (extra requests, one per result)"),
                     ),
             )
             .subcommand(
                 Command::new("hold")
                     .about("Show physical holdings")
-                    .arg(Arg::new("id").required(true).value_name("RECCTRLID")),
+                    .arg(
+                        Arg::new("id")
+                            .required(true)
+                            .value_name("RECCTRLID")
+                            .help("Record id from `library search` results"),
+                    ),
             )
             .subcommand(
                 Command::new("ebook")
                     .about("Show electronic copies")
-                    .arg(Arg::new("id").required(true).value_name("RECCTRLID")),
+                    .arg(
+                        Arg::new("id")
+                            .required(true)
+                            .value_name("RECCTRLID")
+                            .help("Record id from `library search` results"),
+                    ),
             ),
         Command::new("electricity")
             .about("Read dorm electricity balance")
@@ -100,7 +115,7 @@ pub(crate) fn commands() -> Vec<Command> {
             )
             .subcommand(
                 Command::new("search")
-                    .about("Search notice titles")
+                    .about("Search campus notice titles (not the public admissions site)")
                     .arg(Arg::new("keyword").required(true).value_name("KEYWORD"))
                     .arg(
                         Arg::new("count")

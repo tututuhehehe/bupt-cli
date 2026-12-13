@@ -1539,3 +1539,335 @@ fn export_counts_real_events_and_escapes_injected_line_breaks() {
     assert!(unfolded.contains("LOCATION:BEGIN:VEVENT"));
     assert!(!ics.lines().any(|line| line == "伪造课程"));
 }
+
+// ---------------------------------------------------------------------------
+// Weekday selectors, current-week defaults and damaged teaching calendars.
+// A complete calendar with no session on the asked day is a successful
+// empty answer; a missing, holed or duplicated teaching-week date is not.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bare_schedule_returns_the_current_teaching_week_and_tomorrow_follows_the_calendar() {
+    let sandbox = Sandbox::new();
+    let snapshot = synthetic_snapshot(USER, "graduate");
+    write_credentials(&sandbox, USER, "graduate");
+    let (cache, before) = write_cache(&sandbox, &snapshot.entry);
+    let today = local_today();
+    let monday = monday_of(today);
+
+    let payload = assert_success(&run(&sandbox, &["schedule"]));
+    assert_eq!(payload["label"], json!("本周"));
+    assert_eq!(payload["week"], json!(4));
+    assert_eq!(
+        payload["range"],
+        json!([monday.iso(), monday.add_days(6).iso()])
+    );
+    assert_eq!(payload["count"], json!(1));
+    assert_eq!(payload["classes"][0]["name"], json!("今日合成课程"));
+    assert_eq!(payload["classes"][0]["date"], json!(today.iso()));
+
+    let tomorrow = today.add_days(1);
+    let tomorrow_week = if today.weekday_index() == 6 { 5 } else { 4 };
+    let payload = assert_success(&run(&sandbox, &["schedule", "--tomorrow"]));
+    assert_eq!(payload["range"], json!([tomorrow.iso(), tomorrow.iso()]));
+    assert_eq!(payload["week"], json!(tomorrow_week));
+    assert_eq!(payload["label"], json!(tomorrow.iso()));
+    assert_eq!(payload["count"], json!(0));
+    assert_eq!(fs::read(&cache).expect("read cache after queries"), before);
+}
+
+#[test]
+fn no_class_day_in_a_complete_calendar_still_succeeds() {
+    let sandbox = Sandbox::new();
+    let snapshot = synthetic_snapshot(USER, "graduate");
+    write_credentials(&sandbox, USER, "graduate");
+    write_cache(&sandbox, &snapshot.entry);
+    // Week 2 Monday has no synthetic course, but its date is present.
+    let date = snapshot.monday.add_days(7).iso();
+
+    let payload = assert_success(&run(&sandbox, &["schedule", "--date", &date]));
+    assert_eq!(payload["week"], json!(2));
+    assert_eq!(payload["range"], json!([date.clone(), date]));
+    assert_eq!(payload["count"], json!(0));
+    assert_eq!(payload["classes"], json!([]));
+}
+
+#[test]
+fn conflicting_schedule_selectors_are_usage_before_business_state() {
+    let today = local_today().iso();
+    let cases: Vec<Vec<String>> = vec![
+        vec!["schedule".into(), "--today".into(), "--tomorrow".into()],
+        vec![
+            "schedule".into(),
+            "--today".into(),
+            "--date".into(),
+            today.clone(),
+        ],
+        vec![
+            "schedule".into(),
+            "--tomorrow".into(),
+            "--week".into(),
+            "4".into(),
+        ],
+        vec![
+            "schedule".into(),
+            "--today".into(),
+            "--week".into(),
+            "4".into(),
+        ],
+        vec![
+            "schedule".into(),
+            "--week".into(),
+            "4".into(),
+            "--date".into(),
+            today.clone(),
+        ],
+        vec!["schedule".into(), "--raw".into(), "--today".into()],
+        vec!["schedule".into(), "--today".into(), "calendar".into()],
+    ];
+
+    // With a usable snapshot, every conflict is refused and nothing changes.
+    let sandbox = Sandbox::new();
+    let snapshot = synthetic_snapshot(USER, "graduate");
+    write_credentials(&sandbox, USER, "graduate");
+    let (cache, before) = write_cache(&sandbox, &snapshot.entry);
+    for args in &cases {
+        let payload = assert_usage(run_owned(&sandbox, args));
+        let text = error_text(&payload);
+        assert!(
+            text.contains("只能选一个") || text.contains("不能同时"),
+            "{args:?}: conflict must say only one selector may be used: {text}"
+        );
+        assert_eq!(
+            fs::read(&cache).expect("read unchanged cache"),
+            before,
+            "{args:?}: a conflict must not rewrite the snapshot"
+        );
+    }
+
+    // Without credentials or a cache, the same conflicts are still usage
+    // errors: selector validation precedes credential and cache loading.
+    let bare = Sandbox::new();
+    for args in &cases {
+        let payload = assert_usage(run_owned(&bare, args));
+        let text = error_text(&payload);
+        assert!(
+            !text.contains("credentials are not configured"),
+            "{args:?}: conflict validation ran after credential loading: {text}"
+        );
+    }
+    let cache_dir = bare.root().join("cache");
+    if cache_dir.exists() {
+        assert!(
+            fs::read_dir(&cache_dir)
+                .expect("read bare cache dir")
+                .next()
+                .is_none(),
+            "conflicting selectors must not create business state"
+        );
+    }
+}
+
+#[test]
+fn broken_calendar_dates_are_not_reported_as_no_classes() {
+    let snapshot = synthetic_snapshot(USER, "graduate");
+    let mut missing_current = snapshot.entry.clone();
+    missing_current["calendar"]
+        .as_object_mut()
+        .expect("calendar object")
+        .remove("4");
+    let mut missing_first = snapshot.entry.clone();
+    missing_first["calendar"]
+        .as_object_mut()
+        .expect("calendar object")
+        .remove("1");
+    let mut holed = snapshot.entry.clone();
+    holed["calendar"]["4"][2] = json!("");
+    let mut duplicate_within = snapshot.entry.clone();
+    duplicate_within["calendar"]["4"][3] = duplicate_within["calendar"]["4"][2].clone();
+    let mut duplicate_across = snapshot.entry.clone();
+    duplicate_across["calendar"]["5"][0] = duplicate_across["calendar"]["4"][6].clone();
+    let mut short_week = snapshot.entry.clone();
+    short_week["calendar"]["4"]
+        .as_array_mut()
+        .expect("week four dates")
+        .pop();
+    let mut misaligned = snapshot.entry.clone();
+    misaligned["calendar"]["4"] = json!(
+        (0..7)
+            .map(|offset| snapshot.monday.add_days(22 + offset).iso())
+            .collect::<Vec<_>>()
+    );
+    // A whole calendar week between teaching weeks 4 and 5: the asked
+    // Monday belongs to no teaching week in the snapshot.
+    let mut gap_day = snapshot.entry.clone();
+    for week in 5..=8 {
+        let key = week.to_string();
+        gap_day["calendar"][&key] = json!(
+            (0..7)
+                .map(|offset| snapshot.monday.add_days(7 * (week - 1) + 7 + offset).iso())
+                .collect::<Vec<_>>()
+        );
+    }
+    let gap_date = snapshot.monday.add_days(28).iso();
+
+    let bare: Vec<String> = vec!["schedule".to_string()];
+    // The gap case's calendar itself is consistent (a whole-week break);
+    // only the asked gap date has no teaching week, so its calendar view
+    // still succeeds below.
+    let cases: Vec<(Value, Vec<String>, &str, bool)> = vec![
+        (missing_current, bare.clone(), "缺少第 4 周", true),
+        (missing_first, bare.clone(), "第 1 教学周", true),
+        (holed, bare.clone(), "日期", true),
+        (duplicate_within, bare.clone(), "重复", true),
+        (duplicate_across, bare.clone(), "重复", true),
+        (short_week, bare.clone(), "七天", true),
+        (misaligned, bare.clone(), "星期一", true),
+        (
+            gap_day,
+            vec![
+                "schedule".to_string(),
+                "--date".to_string(),
+                gap_date.clone(),
+            ],
+            "schedule update",
+            false,
+        ),
+    ];
+
+    for (entry, args, needle, calendar_broken) in &cases {
+        let sandbox = Sandbox::new();
+        write_credentials(&sandbox, USER, "graduate");
+        let (cache, before) = write_cache(&sandbox, entry);
+        let payload = assert_usage(run_owned(&sandbox, args));
+        let text = error_text(&payload);
+        assert!(
+            text.contains(needle),
+            "{args:?}: broken calendar must name the problem ({needle}): {text}"
+        );
+        assert!(
+            text.contains("schedule update"),
+            "{args:?}: broken calendar must guide a refresh: {text}"
+        );
+        assert!(
+            !text.contains("会话"),
+            "{args:?}: a covering but broken snapshot must not scan the network for a session: {text}"
+        );
+        assert_eq!(
+            fs::read(&cache).expect("read unchanged cache"),
+            before,
+            "{args:?}: a broken-calendar read must preserve the old file"
+        );
+        // The calendar view must not present the same broken dates as fact.
+        let calendar_args = vec!["schedule".to_string(), "calendar".to_string()];
+        if *calendar_broken {
+            let payload = assert_usage(run_owned(&sandbox, &calendar_args));
+            assert!(
+                error_text(&payload).contains("schedule update"),
+                "calendar view must guide a refresh for a broken calendar: {payload}"
+            );
+        } else {
+            assert_success(&run_owned(&sandbox, &calendar_args));
+        }
+        assert_eq!(fs::read(&cache).expect("read cache after calendar"), before);
+    }
+}
+
+#[test]
+fn export_from_a_broken_file_names_the_course_before_the_calendar_error() {
+    // A holed Wednesday date breaks both the calendar and the Wednesday
+    // course in week 2; the export error must name that course and must
+    // not replace the existing .ics file.
+    let sandbox = Sandbox::new();
+    let snapshot = synthetic_snapshot(USER, "graduate");
+    let mut entry = snapshot.entry.clone();
+    entry["calendar"]["2"][2] = json!("");
+    write_credentials(&sandbox, USER, "graduate");
+    write_cache(&sandbox, &entry);
+    let out = sandbox.root().join("broken-export.ics");
+    fs::write(&out, b"OLD ICS").expect("write pre-existing export");
+
+    let invocation = run(
+        &sandbox,
+        &[
+            "schedule",
+            "export",
+            "--out",
+            out.to_str().unwrap(),
+            "--no-open-folder",
+        ],
+    );
+    assert_eq!(invocation.code(), 5, "export data errors stay upstream 5");
+    assert!(invocation.0.stdout.is_empty());
+    let payload = invocation.stderr_json();
+    let text = error_text(&payload);
+    assert!(
+        text.contains("光纤通信原理") && text.contains("日期"),
+        "export must name the affected course and its date problem: {text}"
+    );
+    assert_eq!(fs::read(&out).expect("read preserved export"), b"OLD ICS");
+
+    // A missing start time is likewise named, with the old file preserved.
+    let sandbox = Sandbox::new();
+    let mut entry = snapshot.entry.clone();
+    entry["courses"] = json!([{
+        "name": "缺时间课程",
+        "weekday_index": 2,
+        "weeks": [2],
+        "period_start": 1,
+        "period_end": 1,
+        "time_start": "",
+        "time_end": "09:35",
+        "teachers": [],
+        "rooms": [],
+        "campus": ""
+    }]);
+    write_credentials(&sandbox, USER, "graduate");
+    write_cache(&sandbox, &entry);
+    let out = sandbox.root().join("missing-time.ics");
+    fs::write(&out, b"OLD ICS").expect("write pre-existing export");
+    let invocation = run(
+        &sandbox,
+        &[
+            "schedule",
+            "export",
+            "--out",
+            out.to_str().unwrap(),
+            "--no-open-folder",
+        ],
+    );
+    assert_eq!(invocation.code(), 5);
+    let text = error_text(&invocation.stderr_json());
+    assert!(
+        text.contains("缺时间课程") && text.contains("开始时间"),
+        "missing-time export must name the course: {text}"
+    );
+    assert_eq!(fs::read(&out).expect("read preserved export"), b"OLD ICS");
+}
+
+#[test]
+fn schedule_and_exams_help_name_the_current_week_and_enrolled_course_exams() {
+    let sandbox = Sandbox::new();
+    let schedule_help =
+        String::from_utf8_lossy(&run(&sandbox, &["help", "schedule"]).0.stdout).into_owned();
+    assert_eq!(run(&sandbox, &["help", "schedule"]).code(), 0);
+    for needle in [
+        "current teaching week",
+        "containing today",
+        "teaching week N",
+        "only one",
+    ] {
+        assert!(
+            schedule_help.contains(needle),
+            "schedule help must contain {needle:?}:\n{schedule_help}"
+        );
+    }
+    let exams_help =
+        String::from_utf8_lossy(&run(&sandbox, &["help", "exams"]).0.stdout).into_owned();
+    for needle in ["enrolled-course", "not admission exams"] {
+        assert!(
+            exams_help.contains(needle),
+            "exams help must contain {needle:?}:\n{exams_help}"
+        );
+    }
+}

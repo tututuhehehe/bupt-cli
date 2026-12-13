@@ -628,7 +628,7 @@ fn status_document(
             && cookies.usable > 0
             && ucloud_present
             && !ucloud_expired,
-        "note": "locally_valid is based on cached expiries; use `bupt diagnose` for live checks",
+        "note": "locally_valid is only a local estimate from cached expiries and does not prove a service will accept the session; run the specific command to check that service, and use `bupt diagnose` only for troubleshooting availability",
     })
 }
 
